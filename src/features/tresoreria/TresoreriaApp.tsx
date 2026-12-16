@@ -20,6 +20,8 @@ import {
   proposeAll,
   resolveAll,
 } from "./matching";
+import { ReceiptsSection } from "./ReceiptsSection";
+import { buildSampleReceipts, mergeReceipts, reconcileReceipts } from "./receipts";
 import { SAMPLE_QUOTA_EUROS } from "./sample-data";
 import {
   CATEGORY_LABELS,
@@ -28,6 +30,7 @@ import {
   type Decision,
   type MatchLevel,
   type Movement,
+  type Receipt,
   type ResolvedMovement,
   type Student,
 } from "./types";
@@ -96,6 +99,9 @@ export function TresoreriaApp({
   const [movementsNotice, setMovementsNotice] = useState<Notice | null>(null);
   const [studentsNotice, setStudentsNotice] = useState<Notice | null>(null);
   const [exportNotice, setExportNotice] = useState<Notice | null>(null);
+  // Simulated receipts: informative only, never written into movements or decisions.
+  const [receipts, setReceipts] = useState<Receipt[]>([]);
+  const [receiptsNotice, setReceiptsNotice] = useState<string | null>(null);
 
   const parsedQuota = parseAmountText(quotaText);
   const quotaCents = parsedQuota !== null && parsedQuota > 0 ? parsedQuota : null;
@@ -109,6 +115,20 @@ export function TresoreriaApp({
     [movements, students, proposals, decisions],
   );
   const totals = useMemo(() => computeTotals(resolved, movements), [resolved, movements]);
+  const receiptResults = useMemo(
+    () => reconcileReceipts(receipts, students, movements),
+    [receipts, students, movements],
+  );
+
+  function syncSampleReceipts() {
+    const merged = mergeReceipts(receipts, buildSampleReceipts());
+    setReceipts(merged.receipts);
+    setReceiptsNotice(
+      merged.added > 0
+        ? `Simulació: s'han afegit ${merged.added} justificants de mostra.`
+        : `Simulació: cap justificant nou. Els ${merged.receipts.length} de mostra ja hi eren i no s'ha duplicat res.`,
+    );
+  }
 
   async function importMovements(file: File) {
     try {
@@ -166,6 +186,8 @@ export function TresoreriaApp({
     setMovementsNotice(null);
     setStudentsNotice(null);
     setExportNotice(null);
+    setReceipts([]);
+    setReceiptsNotice(null);
   }
 
   function setDecision(id: string, decision: Decision | null) {
@@ -196,7 +218,7 @@ export function TresoreriaApp({
     return true;
   });
   const pendingCount = resolved.filter((r) => r.effectiveCategory === "pendent").length;
-  const hasData = movements.length > 0 || students.length > 0;
+  const hasData = movements.length > 0 || students.length > 0 || receipts.length > 0;
 
   return (
     <div className="min-h-screen bg-background">
@@ -258,6 +280,8 @@ export function TresoreriaApp({
             />
           </div>
         </Step>
+
+        <ReceiptsSection results={receiptResults} notice={receiptsNotice} onSync={syncSampleReceipts} />
 
         <Step
           number={2}

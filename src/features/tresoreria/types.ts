@@ -90,3 +90,41 @@ export interface Totals {
   importedExpenseCents: number;
   balanced: boolean;
 }
+
+/** A simulated, already structured payment receipt. Kept in memory only. */
+export interface Receipt {
+  id: string;
+  fullName: string;
+  course: string;
+  amountCents: number;
+  /** ISO yyyy-mm-dd */
+  date: string;
+  reference: string | null;
+}
+
+export type ReceiptStatus = "coincidencia" | "sense_ingres" | "per_revisar" | "sense_identificar";
+
+export const RECEIPT_STATUS_LABELS: Record<ReceiptStatus, string> = {
+  coincidencia: "Coincideix amb un únic alumne i un únic ingrés",
+  sense_ingres: "Alumne identificat, sense ingrés al fitxer carregat",
+  per_revisar: "Per revisar",
+  sense_identificar: "Justificant sense identificar",
+};
+
+export const RECEIPT_STATUS_ORDER: ReceiptStatus[] = [
+  "coincidencia",
+  "sense_ingres",
+  "per_revisar",
+  "sense_identificar",
+];
+
+/** Informative only: a receipt status never confirms, splits or changes any movement. */
+export interface ReceiptResult {
+  receipt: Receipt;
+  status: ReceiptStatus;
+  reason: string;
+  student: Student | null;
+  /** The single income it lines up with, when there is exactly one. */
+  movement: Movement | null;
+  duplicate: boolean;
+}

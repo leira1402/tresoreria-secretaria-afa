@@ -22,7 +22,7 @@ export function normalize(text: string): string {
 
 const NAME_STOPWORDS = new Set(["del", "dels", "les", "los", "las"]);
 
-function nameTokens(name: string): string[] {
+export function nameTokens(name: string): string[] {
   return normalize(name)
     .split(" ")
     .filter((t) => t.length >= 3 && !NAME_STOPWORDS.has(t));

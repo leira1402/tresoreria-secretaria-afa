@@ -10,6 +10,7 @@ import {
   parseStudents,
 } from "@/features/tresoreria/excel";
 import { computeTotals, proposeAll, resolveAll } from "@/features/tresoreria/matching";
+import { buildSampleReceipts, mergeReceipts, reconcileReceipts } from "@/features/tresoreria/receipts";
 import type { Decision, Movement, Student } from "@/features/tresoreria/types";
 
 async function loadSample(): Promise<{ movements: Movement[]; students: Student[] }> {
@@ -135,5 +136,74 @@ describe("Tresoreria AFA", () => {
     let income = 0;
     for (let r = 2; r <= 6; r++) income += Number(ts?.getRow(r).getCell(3).value ?? 0);
     expect(Math.round(income * 100)).toBe(totals.importedIncomeCents);
+  });
+
+  describe("justificants simulats", () => {
+    const statusOf = async (id: string) => {
+      const { movements, students } = await loadSample();
+      const r = reconcileReceipts(buildSampleReceipts(), students, movements).find((x) => x.receipt.id === id);
+      if (!r) throw new Error(`missing ${id}`);
+      return r;
+    };
+
+    it("does not duplicate receipts when the sync is repeated", () => {
+      const first = mergeReceipts([], buildSampleReceipts());
+      const second = mergeReceipts(first.receipts, buildSampleReceipts());
+      expect(first.added).toBe(first.receipts.length);
+      expect(second.added).toBe(0);
+      expect(second.receipts).toEqual(first.receipts);
+    });
+
+    it("reports a match only for a single student and a single income", async () => {
+      const r = await statusOf("JUS-001");
+      expect(r.status).toBe("coincidencia");
+      expect(r.student?.name).toBe("Martina Soler Vidal");
+      expect(r.movement?.concept).toContain("Martina Soler Vidal");
+    });
+
+    it("reports an identified student with no income in the loaded file", async () => {
+      const r = await statusOf("JUS-004");
+      expect(r.status).toBe("sense_ingres");
+      expect(r.student?.name).toBe("Clara Mas Ribas");
+    });
+
+    it("lists receipts that match no student as unidentified", async () => {
+      const r = await statusOf("JUS-005");
+      expect(r.status).toBe("sense_identificar");
+      expect(r.student).toBeNull();
+    });
+
+    it("leaves ambiguous names, duplicated incomes and duplicated receipts for review", async () => {
+      expect((await statusOf("JUS-006")).status).toBe("per_revisar");
+      expect((await statusOf("JUS-007")).status).toBe("per_revisar");
+      const a = await statusOf("JUS-008");
+      const b = await statusOf("JUS-009");
+      expect([a.status, b.status]).toEqual(["per_revisar", "per_revisar"]);
+      expect(a.duplicate && b.duplicate).toBe(true);
+    });
+
+    it("leaves a single 70 € income for two siblings for review, without splitting it", async () => {
+      const nil = await statusOf("JUS-010");
+      const mar = await statusOf("JUS-011");
+      expect(nil.status).toBe("per_revisar");
+      expect(mar.status).toBe("per_revisar");
+      expect(nil.movement?.amountCents).toBe(7000);
+      expect(mar.movement?.id).toBe(nil.movement?.id);
+    });
+
+    it("changes no movement, confirmation or total", async () => {
+      const { movements, students } = await loadSample();
+      const before = structuredClone(movements);
+      const proposals = proposeAll(movements, students, QUOTA);
+      const totalsBefore = computeTotals(resolveAll(movements, students, proposals, {}), movements);
+      const synced = mergeReceipts(mergeReceipts([], buildSampleReceipts()).receipts, buildSampleReceipts());
+      reconcileReceipts(synced.receipts, students, movements);
+      expect(movements).toEqual(before);
+      const totalsAfter = computeTotals(
+        resolveAll(movements, students, proposeAll(movements, students, QUOTA), {}),
+        movements,
+      );
+      expect(totalsAfter).toEqual(totalsBefore);
+    });
   });
 });
