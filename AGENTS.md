@@ -28,3 +28,10 @@ use the editor.
   own key and store it in Secrets.
 - **Secrets.** Lovable manages them. Do not put secret values in the repo.
 <!-- LOVABLE:END -->
+
+## Project rules
+
+- Feature code lives in `src/features/tresoreria/`: `matching.ts` holds the pure rules (proposals, review resolution, totals), `excel.ts` the spreadsheet I/O, `TresoreriaApp.tsx` the UI. Why: rules stay testable without a browser (`src/test/tresoreria.test.ts`).
+- Spreadsheets are read and written only in the browser with ExcelJS, loaded through a dynamic `import("exceljs")` inside `excel.ts`. No server functions or API routes for file handling. Why: files must never leave the user's tab.
+- Review state is React state only; do not add localStorage, sessionStorage, IndexedDB or a backend. Why: the review must vanish when the tab closes.
+- Amounts are integer cents everywhere; convert to euros only for display and Excel cells. Why: totals must match the imported movements exactly.
