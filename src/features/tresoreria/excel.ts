@@ -378,7 +378,20 @@ export async function buildExport(
 
   // Informative sheets. None of them adds to the totals above.
   const js = wb.addWorksheet("Assignacions conjuntes");
-  js.columns = [{ width: 12 }, { width: 58 }, { width: 20 }, { width: 28 }, { width: 10 }, { width: 22 }];
+  js.columns = [
+    { width: 12 },
+    { width: 58 },
+    { width: 20 },
+    { width: 28 },
+    { width: 10 },
+    { width: 22 },
+    { width: 22 },
+  ];
+  // Receipts the treasurer linked by hand, by movement and student.
+  const linkedReceipt = new Map<string, string>();
+  for (const v of trace.receipts) {
+    if (v.linked) linkedReceipt.set(`${v.linked.movement.id}|${v.linked.student.id}`, v.linked.receiptId);
+  }
   styleHeader(
     js.addRow([
       "Data",
@@ -387,6 +400,7 @@ export async function buildExport(
       "Alumne",
       "Curs",
       "Quota assignada (informativa)",
+      "Justificant vinculat",
     ]),
   );
   for (const r of resolved) {
@@ -399,6 +413,7 @@ export async function buildExport(
         a.student.name,
         a.student.course,
         a.amountCents / 100,
+        linkedReceipt.get(`${r.movement.id}|${a.student.id}`) ?? null,
       ]);
       row.getCell(1).numFmt = DATE_FORMAT;
       row.getCell(3).numFmt = MONEY_FORMAT;
@@ -439,13 +454,24 @@ export async function buildExport(
     const wasUndone = undone.has(r.movement.id);
     let origin: string;
     let reason = r.proposal.reason;
+    const linkedHere =
+      r.confirmed && r.split
+        ? r.assignments.flatMap((a) => {
+            const id = linkedReceipt.get(`${r.movement.id}|${a.student.id}`);
+            return id ? [{ id, name: a.student.name }] : [];
+          })
+        : [];
     if (r.auto) {
       origin = "Automàtica (triple coincidència)";
       reason = r.auto.reason;
     } else if (r.confirmed) {
       origin = wasUndone ? "Automàtica desfeta; després confirmada a mà" : "Manual (tresorera)";
       reason = r.split
-        ? `Repartiment manual en dues quotes: ${r.assignments.map((a) => a.student.name).join(" + ")}.`
+        ? `Repartiment manual en dues quotes: ${r.assignments.map((a) => a.student.name).join(" + ")}. ${
+            linkedHere.length > 0
+              ? `Justificants vinculats a mà: ${linkedHere.map((l) => `${l.id} (${l.name})`).join(", ")}.`
+              : "Cap justificant vinculat."
+          }`
         : "Confirmat a mà per la tresorera.";
     } else if (wasUndone) {
       origin = "Automàtica desfeta per la tresorera: a revisió";
@@ -459,7 +485,7 @@ export async function buildExport(
       r.movement.concept,
       r.status,
       origin,
-      r.auto?.receiptId ?? null,
+      r.auto?.receiptId ?? (linkedHere.length > 0 ? linkedHere.map((l) => l.id).join(", ") : null),
       reason,
       r.movement.fileName,
       r.movement.row,
@@ -494,7 +520,8 @@ export async function buildExport(
       ]),
     );
     for (const v of views) {
-      const { receipt, movement } = v.result;
+      const { receipt } = v.result;
+      const movement = v.linked?.movement ?? v.result.movement;
       const row = rs.addRow([
         receipt.id,
         receipt.fullName,
@@ -510,8 +537,10 @@ export async function buildExport(
       row.getCell(5).numFmt = DATE_FORMAT;
     }
   };
-  const byStatus = (wanted: string[]) => trace.receipts.filter((v) => wanted.includes(v.result.status));
-  receiptSheet("Justificants", byStatus(["coincidencia", "per_revisar"]));
+  // A manually reconciled receipt always goes with the main list, whatever it was before.
+  const byStatus = (wanted: string[]) =>
+    trace.receipts.filter((v) => wanted.includes(v.linked ? "conciliat_manual" : v.result.status));
+  receiptSheet("Justificants", byStatus(["coincidencia", "per_revisar", "conciliat_manual"]));
   receiptSheet("Justificants sense ingrés", byStatus(["sense_ingres"]));
   receiptSheet("Justificants sense identificar", byStatus(["sense_identificar"]));
 

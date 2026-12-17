@@ -26,9 +26,12 @@ import {
   buildSampleReceipts,
   describeReceipts,
   keepValidAuto,
+  linkableReceipts,
+  manualLinks,
   mergeReceipts,
   planAutoConfirmations,
   reconcileReceipts,
+  splitLinkError,
 } from "./receipts";
 import { SAMPLE_QUOTA_EUROS } from "./sample-data";
 import {
@@ -40,6 +43,8 @@ import {
   type MatchLevel,
   type Movement,
   type Receipt,
+  type ReceiptFilter,
+  type ReceiptResult,
   type ResolvedMovement,
   type Student,
 } from "./types";
@@ -94,9 +99,13 @@ function errorNotice(error: unknown): Notice {
 export function TresoreriaApp({
   filter,
   onFilterChange,
+  receiptFilter,
+  onReceiptFilterChange,
 }: {
   filter: ReviewFilter;
   onFilterChange: (filter: ReviewFilter) => void;
+  receiptFilter: ReceiptFilter;
+  onReceiptFilterChange: (filter: ReceiptFilter) => void;
 }) {
   // Everything lives in component state only: closing or reloading the tab discards it.
   const [movements, setMovements] = useState<Movement[]>([]);
@@ -136,9 +145,11 @@ export function TresoreriaApp({
     [movements, students, proposals, activeDecisions, quotaCents],
   );
   const totals = useMemo(() => computeTotals(resolved, movements), [resolved, movements]);
+  // Explicit receipt links live inside the split decision, so undoing the split drops them.
+  const links = useMemo(() => manualLinks(receiptResults, resolved), [receiptResults, resolved]);
   const receiptViews = useMemo(
-    () => describeReceipts(receiptResults, plans, activeDecisions, autoBlocked),
-    [receiptResults, plans, activeDecisions, autoBlocked],
+    () => describeReceipts(receiptResults, plans, activeDecisions, autoBlocked, links),
+    [receiptResults, plans, activeDecisions, autoBlocked, links],
   );
 
   function syncSampleReceipts() {
@@ -328,7 +339,13 @@ export function TresoreriaApp({
           </div>
         </Step>
 
-        <ReceiptsSection views={receiptViews} notice={receiptsNotice} onSync={syncSampleReceipts} />
+        <ReceiptsSection
+          views={receiptViews}
+          notice={receiptsNotice}
+          onSync={syncSampleReceipts}
+          filter={receiptFilter}
+          onFilterChange={onReceiptFilterChange}
+        />
 
         <Step
           number={2}
@@ -399,6 +416,8 @@ export function TresoreriaApp({
                         students={students}
                         quotaCents={quotaCents}
                         undone={autoBlocked[r.movement.id] === "desfet"}
+                        receiptResults={receiptResults}
+                        resolved={resolved}
                         onDecision={setDecision}
                       />
                     ))}
@@ -626,16 +645,21 @@ function ReviewRow({
   students,
   quotaCents,
   undone,
+  receiptResults,
+  resolved,
   onDecision,
 }: {
   r: ResolvedMovement;
   students: Student[];
   quotaCents: number | null;
   undone: boolean;
+  receiptResults: ReceiptResult[];
+  resolved: ResolvedMovement[];
   onDecision: (id: string, decision: Decision | null) => void;
 }) {
   const { movement: m, proposal: p } = r;
   const split = r.split;
+  const linkError = split ? splitLinkError(receiptResults, resolved, m.id, split) : null;
   // Only an income of exactly two fees can be split, and only by hand.
   const canSplit = quotaCents !== null && m.amountCents === quotaCents * 2;
   const sorted = [...students].sort((a, b) => a.name.localeCompare(b.name, "ca"));
@@ -729,8 +753,14 @@ function ReviewRow({
                         category: "quotes",
                         studentId: null,
                         confirmed: false,
+                        // Changing the student drops the receipt linked to this fee.
                         split: split.map((other, j) =>
-                          j === i ? { ...other, studentId: e.target.value === "" ? null : e.target.value } : other,
+                          j === i
+                            ? {
+                                studentId: e.target.value === "" ? null : e.target.value,
+                                amountCents: other.amountCents,
+                              }
+                            : other,
                         ),
                       })
                     }
@@ -738,6 +768,45 @@ function ReviewRow({
                     <option value="">Sense alumne assignat</option>
                     {sorted.map(option)}
                   </select>
+                  {part.studentId && receiptResults.length > 0
+                    ? (() => {
+                        const options = linkableReceipts(receiptResults, resolved, m.id, part);
+                        const current = part.receiptId ?? "";
+                        if (options.length === 0 && current === "") {
+                          return <span>Cap justificant d'aquest alumne per vincular.</span>;
+                        }
+                        return (
+                          <select
+                            aria-label={`Justificant de la quota ${i + 1}`}
+                            className={selectClass}
+                            value={current}
+                            disabled={r.confirmed}
+                            onChange={(e) =>
+                              onDecision(m.id, {
+                                category: "quotes",
+                                studentId: null,
+                                confirmed: false,
+                                split: split.map((other, j) =>
+                                  j === i
+                                    ? { ...other, receiptId: e.target.value === "" ? null : e.target.value }
+                                    : other,
+                                ),
+                              })
+                            }
+                          >
+                            <option value="">Cap justificant vinculat</option>
+                            {current !== "" && !options.some((o) => o.receipt.id === current) ? (
+                              <option value={current}>{current}</option>
+                            ) : null}
+                            {options.map((o) => (
+                              <option key={o.receipt.id} value={o.receipt.id}>
+                                {o.receipt.id} · {o.receipt.fullName} · {formatDate(o.receipt.date)}
+                              </option>
+                            ))}
+                          </select>
+                        );
+                      })()
+                    : null}
                 </label>
               ))}
               <p className="text-xs text-muted-foreground tabular-nums">
@@ -748,6 +817,11 @@ function ReviewRow({
               {r.splitError && !r.confirmed ? (
                 <p className="text-xs font-medium text-alert" data-testid="split-error">
                   {r.splitError}
+                </p>
+              ) : null}
+              {linkError ? (
+                <p className="text-xs font-medium text-alert" data-testid="link-error">
+                  {linkError}
                 </p>
               ) : null}
               {!r.confirmed ? (
@@ -820,7 +894,7 @@ function ReviewRow({
             <>
               <Button
                 size="sm"
-                disabled={!r.canConfirm}
+                disabled={!r.canConfirm || linkError !== null}
                 onClick={() =>
                   onDecision(m.id, {
                     category: r.category,

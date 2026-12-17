@@ -8,11 +8,15 @@ import {
   type AutoBlock,
   type AutoPlan,
   type Decision,
+  type ManualLink,
   type Movement,
   type Proposal,
   type Receipt,
   type ReceiptResult,
+  type ReceiptFilter,
   type ReceiptView,
+  type ResolvedMovement,
+  type SplitPart,
   type Student,
 } from "./types";
 
@@ -340,14 +344,104 @@ export function applyAutoConfirmations(
   return { decisions: next, applied, respected };
 }
 
+// ---- Manual reconciliation of receipts with the fees of a joint income ----
+
+/** A receipt is spent once an automatic confirmation or another confirmed split uses it. */
+function takenElsewhere(receiptId: string, resolved: ResolvedMovement[], movementId: string): boolean {
+  return resolved.some(
+    (r) =>
+      r.movement.id !== movementId &&
+      r.confirmed &&
+      (r.auto?.receiptId === receiptId || (r.split ?? []).some((p) => p.receiptId === receiptId)),
+  );
+}
+
+/**
+ * Receipts the treasurer may link to one fee of a split: the receipt must identify that very
+ * student (full name and course) for the fee amount, and must not be reconciled anywhere else.
+ * Nothing is ever linked here: amount, concept or kinship alone never reconcile a receipt.
+ */
+export function linkableReceipts(
+  results: ReceiptResult[],
+  resolved: ResolvedMovement[],
+  movementId: string,
+  part: SplitPart,
+): ReceiptResult[] {
+  if (!part.studentId) return [];
+  return results.filter(
+    (r) =>
+      r.student?.id === part.studentId &&
+      r.receipt.amountCents === part.amountCents &&
+      !takenElsewhere(r.receipt.id, resolved, movementId),
+  );
+}
+
+/** Why the links of a split cannot stand, or null when they can (or there are none). */
+export function splitLinkError(
+  results: ReceiptResult[],
+  resolved: ResolvedMovement[],
+  movementId: string,
+  split: SplitPart[],
+): string | null {
+  const seen = new Set<string>();
+  for (const part of split) {
+    const id = part.receiptId;
+    if (!id) continue;
+    if (seen.has(id)) return `El justificant ${id} no es pot vincular a dues quotes.`;
+    seen.add(id);
+    if (takenElsewhere(id, resolved, movementId)) {
+      return `El justificant ${id} ja està conciliat amb un altre ingrés.`;
+    }
+    if (!linkableReceipts(results, resolved, movementId, part).some((r) => r.receipt.id === id)) {
+      return `El justificant ${id} no correspon a l'alumne i a l'import d'aquesta quota.`;
+    }
+  }
+  return null;
+}
+
+/** The explicit links of the confirmed splits. Undoing a split removes its links with it. */
+export function manualLinks(results: ReceiptResult[], resolved: ResolvedMovement[]): Map<string, ManualLink> {
+  const links = new Map<string, ManualLink>();
+  for (const r of resolved) {
+    if (!r.confirmed || !r.split) continue;
+    if (splitLinkError(results, resolved, r.movement.id, r.split) !== null) continue;
+    for (const part of r.split) {
+      const student = r.assignments.find((a) => a.student.id === part.studentId)?.student;
+      if (part.receiptId && student) {
+        links.set(part.receiptId, { receiptId: part.receiptId, movement: r.movement, student });
+      }
+    }
+  }
+  return links;
+}
+
+/** Group a receipt is listed, filtered and counted under. */
+export function matchesReceiptFilter(view: ReceiptView, filter: ReceiptFilter): boolean {
+  if (filter === "tots") return true;
+  if (filter === "confirmat_auto") return view.outcome === "confirmat_auto";
+  if (filter === "conciliat_manual") return view.outcome === "conciliat_manual";
+  return view.outcome !== "conciliat_manual" && view.result.status === filter;
+}
+
 /** What each receipt ended up as, with the reason shown to the treasurer and exported. */
 export function describeReceipts(
   results: ReceiptResult[],
   plans: Map<string, AutoPlan>,
   decisions: Record<string, Decision>,
   blocked: Record<string, AutoBlock>,
+  links: Map<string, ManualLink> = new Map(),
 ): ReceiptView[] {
   return results.map((result): ReceiptView => {
+    const linked = links.get(result.receipt.id);
+    if (linked) {
+      return {
+        result,
+        outcome: "conciliat_manual",
+        label: "Conciliat manualment",
+        reason: `La tresorera l'ha vinculat a la quota de ${linked.student.name} (${linked.student.course}) dins l'ingrés conjunt de ${euros(linked.movement.amountCents)} repartit a mà.`,
+        linked,
+      };
+    }
     const plan = plans.get(result.receipt.id);
     if (!plan) {
       return { result, outcome: null, label: RECEIPT_STATUS_LABELS[result.status], reason: result.reason };

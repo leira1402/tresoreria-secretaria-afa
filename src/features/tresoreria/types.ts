@@ -57,6 +57,8 @@ export interface Proposal {
 export interface SplitPart {
   studentId: string | null;
   amountCents: number;
+  /** Receipt the treasurer explicitly linked to this fee. Lives and dies with the split. */
+  receiptId?: string | null;
 }
 
 /** Set only on confirmations made by a sync, so they can be told apart and undone. */
@@ -165,7 +167,32 @@ export type AutoPlan =
 /** Movements a sync must leave alone: an undone automatic confirmation or a manual decision. */
 export type AutoBlock = "desfet" | "manual";
 
-export type ReceiptOutcome = "confirmat_auto" | "desfet" | "manual" | "triple_pendent" | "revisio";
+export type ReceiptOutcome =
+  | "confirmat_auto"
+  | "conciliat_manual"
+  | "desfet"
+  | "manual"
+  | "triple_pendent"
+  | "revisio";
+
+/** A receipt the treasurer linked by hand to one fee of a confirmed joint income. */
+export interface ManualLink {
+  receiptId: string;
+  movement: Movement;
+  student: Student;
+}
+
+export type ReceiptFilter = "tots" | ReceiptStatus | "conciliat_manual" | "confirmat_auto";
+
+export const RECEIPT_FILTERS: ReceiptFilter[] = [
+  "tots",
+  "coincidencia",
+  "sense_ingres",
+  "per_revisar",
+  "sense_identificar",
+  "conciliat_manual",
+  "confirmat_auto",
+];
 
 export interface ReceiptView {
   result: ReceiptResult;
@@ -173,4 +200,6 @@ export interface ReceiptView {
   outcome: ReceiptOutcome | null;
   label: string;
   reason: string;
+  /** Set only when the receipt is manually reconciled with one fee of a joint income. */
+  linked?: ManualLink;
 }

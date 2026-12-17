@@ -15,9 +15,13 @@ import {
   buildSampleReceipts,
   describeReceipts,
   keepValidAuto,
+  linkableReceipts,
+  manualLinks,
+  matchesReceiptFilter,
   mergeReceipts,
   planAutoConfirmations,
   reconcileReceipts,
+  splitLinkError,
 } from "@/features/tresoreria/receipts";
 import type { AutoBlock, Decision, Movement, Receipt, Student } from "@/features/tresoreria/types";
 
@@ -448,6 +452,112 @@ describe("Tresoreria AFA", () => {
         expect(wb.getWorksheet("Justificants sense ingrés")?.getRow(2).getCell(1).value).toBe("JUS-004");
         expect(wb.getWorksheet("Justificants sense identificar")?.getRow(2).getCell(1).value).toBe("JUS-005");
         expect(wb.getWorksheet("Justificants")?.rowCount).toBe(10);
+      });
+
+      describe("justificants vinculats a mà", () => {
+        const linked = async (nilReceipt: string | null, marReceipt: string | null) => {
+          const { movements, students, proposals, results, plans, auto } = await sync();
+          const joint = find(movements, "germans Nil i Mar");
+          const sid = (name: string) => students.find((s) => s.name === name)?.id ?? null;
+          const decisions: Record<string, Decision> = {
+            ...auto.decisions,
+            [joint.id]: {
+              category: "quotes",
+              studentId: null,
+              confirmed: true,
+              split: [
+                { studentId: sid("Nil Bosch Sala"), amountCents: QUOTA, receiptId: nilReceipt },
+                { studentId: sid("Mar Bosch Sala"), amountCents: QUOTA, receiptId: marReceipt },
+              ],
+            },
+          };
+          const view = (d: Record<string, Decision>) => {
+            const resolved = resolveAll(movements, students, proposals, d, QUOTA);
+            const views = describeReceipts(results, plans, d, {}, manualLinks(results, resolved));
+            return { resolved, views, label: (id: string) => views.find((v) => v.result.receipt.id === id)?.label };
+          };
+          return { movements, students, results, plans, auto, joint, sid, decisions, view };
+        };
+
+        it("shows only the receipt the treasurer linked as «Conciliat manualment»", async () => {
+          const { movements, decisions, view, auto } = await linked("JUS-010", null);
+          const before = view(auto.decisions);
+          expect(before.label("JUS-010")).toBe("Per revisar");
+          expect(before.label("JUS-011")).toBe("Per revisar");
+
+          const { resolved, views, label } = view(decisions);
+          expect(label("JUS-010")).toBe("Conciliat manualment");
+          expect(label("JUS-011")).toBe("Per revisar");
+          const count = (f: Parameters<typeof matchesReceiptFilter>[1]) =>
+            views.filter((v) => matchesReceiptFilter(v, f)).length;
+          const countBefore = (f: Parameters<typeof matchesReceiptFilter>[1]) =>
+            before.views.filter((v) => matchesReceiptFilter(v, f)).length;
+          expect(count("conciliat_manual")).toBe(1);
+          expect(count("per_revisar")).toBe(countBefore("per_revisar") - 1);
+          expect(count("confirmat_auto")).toBe(countBefore("confirmat_auto"));
+          expect(count("tots")).toBe(11);
+          // Unrelated confirmations and the single 70 € movement stay as they were.
+          expect(label("JUS-001")).toBe("Confirmat automàticament");
+          const totals = computeTotals(resolved, movements);
+          expect(totals.count).toBe(15);
+          expect(totals.incomeCents - totals.expenseCents).toBe(106595);
+          expect(totals.byCategory.find((c) => c.category === "quotes")?.incomeCents).toBe(7000 + countBefore("confirmat_auto") * QUOTA);
+        });
+
+        it("returns the linked receipts to «Per revisar» when the split is undone, also after a new sync", async () => {
+          const { decisions, joint, plans, view } = await linked("JUS-010", "JUS-011");
+          expect(view(decisions).label("JUS-011")).toBe("Conciliat manualment");
+          const undone = { ...decisions };
+          delete undone[joint.id];
+          expect(view(undone).label("JUS-010")).toBe("Per revisar");
+          const resynced = applyAutoConfirmations(keepValidAuto(undone, plans), plans, { [joint.id]: "manual" });
+          expect(resynced.decisions[joint.id]).toBeUndefined();
+          const after = view(resynced.decisions);
+          expect(after.label("JUS-010")).toBe("Per revisar");
+          expect(after.label("JUS-011")).toBe("Per revisar");
+          expect(after.label("JUS-001")).toBe("Confirmat automàticament");
+        });
+
+        it("never links by amount or kinship, and never reuses a reconciled receipt", async () => {
+          // The sibling's receipt has the same amount and family, but names another student.
+          const wrong = await linked("JUS-011", null);
+          const w = wrong.view(wrong.decisions);
+          const split = wrong.decisions[wrong.joint.id]?.split ?? [];
+          expect(splitLinkError(wrong.results, w.resolved, wrong.joint.id, split)).toContain("no correspon");
+          expect(w.label("JUS-011")).toBe("Per revisar");
+
+          const twice = await linked("JUS-010", "JUS-010");
+          expect(twice.view(twice.decisions).label("JUS-010")).toBe("Per revisar");
+
+          // A receipt already used by an automatic confirmation is not offered for any other income.
+          const { results, joint, sid, auto, view } = await linked(null, null);
+          const part = { studentId: sid("Ona Riera Font"), amountCents: QUOTA };
+          const ids = (resolved: Parameters<typeof manualLinks>[1]) =>
+            linkableReceipts(results, resolved, joint.id, part).map((r) => r.receipt.id);
+          expect(ids(view({}).resolved)).toEqual(["JUS-003"]);
+          expect(ids(view(auto.decisions).resolved)).toEqual([]);
+        });
+
+        it("exports the manual reconciliation with its traceability", async () => {
+          const { movements, decisions, view } = await linked("JUS-010", null);
+          const { resolved, views } = view(decisions);
+          const wb = new ExcelJS.Workbook();
+          await wb.xlsx.load(
+            await buildExport(resolved, computeTotals(resolved, movements), { receipts: views, undoneIds: [] }),
+          );
+          expect(wb.getWorksheet("Moviments")?.rowCount).toBe(15 + 2);
+          const js = wb.getWorksheet("Assignacions conjuntes");
+          expect(js?.getRow(1).getCell(7).value).toBe("Justificant vinculat");
+          expect(js?.getRow(2).getCell(7).value).toBe("JUS-010");
+          expect(js?.getRow(3).getCell(7).value).toBeNull();
+          const rows: unknown[][] = [];
+          wb.getWorksheet("Justificants")?.eachRow((row) => rows.push([row.getCell(1).value, row.getCell(7).value]));
+          expect(rows).toContainEqual(["JUS-010", "Conciliat manualment"]);
+          expect(rows).toContainEqual(["JUS-011", "Per revisar"]);
+          const trace = wb.getWorksheet("Traçabilitat")?.getRow(16);
+          expect(trace?.getCell(5).value).toBe("JUS-010");
+          expect(String(trace?.getCell(6).value)).toContain("JUS-010 (Nil Bosch Sala)");
+        });
       });
     });
   });
