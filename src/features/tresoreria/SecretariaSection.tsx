@@ -50,7 +50,7 @@ export function SecretariaSection({
           </span>
         </div>
         <p className="mt-1 text-sm text-muted-foreground">
-          Bústia de correus inventats, agrupats amb una classificació suggerida que pots canviar. Els
+          Bústia de correus inventats (famílies, centre i publicitat, tots ficticis), agrupats amb una classificació suggerida que pots canviar. Els
           esborranys de resposta surten de regles fixes d'aquest navegador: es poden editar i copiar,
           però aquí no s'envia res. Un justificant rebut no prova cap ingrés i res d'aquesta secció
           canvia la revisió ni els totals.
@@ -103,6 +103,19 @@ export function SecretariaSection({
                         </p>
                         <p className="font-semibold text-foreground">{mail.subject}</p>
                         <p className="text-sm text-foreground">{mail.body}</p>
+                        {view.highlights.length > 0 ? (
+                          <dl
+                            data-testid="mail-highlights"
+                            className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 rounded-md border border-border bg-muted px-3 py-2 text-sm"
+                          >
+                            {view.highlights.map((h) => (
+                              <div key={h.label} className="contents">
+                                <dt className="font-semibold text-foreground">{h.label}</dt>
+                                <dd className="text-foreground">{h.value}</dd>
+                              </div>
+                            ))}
+                          </dl>
+                        ) : null}
                         {mail.receiptId ? (
                           <p className="rounded-md bg-muted px-2 py-1.5 text-xs text-muted-foreground">
                             Justificant simulat {mail.receiptId} (no és un fitxer adjunt real).{" "}
@@ -139,6 +152,14 @@ export function SecretariaSection({
                         </label>
                       </div>
 
+                      {view.draft === "" && !view.draftEdited ? (
+                        <div className="flex min-w-0 flex-col gap-2" data-testid="mail-advice">
+                          <p className="text-sm font-semibold text-foreground">Sense esborrany</p>
+                          <p className="rounded-md border border-dashed border-border px-3 py-2 text-sm text-muted-foreground">
+                            {view.advice ?? "No s'ha generat cap esborrany."}
+                          </p>
+                        </div>
+                      ) : (
                       <div className="flex min-w-0 flex-col gap-2">
                         <div className="flex flex-wrap items-center gap-2">
                           <p className="text-sm font-semibold text-foreground">Esborrany de resposta</p>
@@ -153,7 +174,7 @@ export function SecretariaSection({
                         </div>
                         <textarea
                           aria-label={`Esborrany de resposta del correu ${mail.id}`}
-                          rows={9}
+                          rows={11}
                           className={`${fieldClass} w-full py-2 leading-relaxed text-foreground`}
                           value={view.draft}
                           onChange={(e) => onEdit(mail.id, { ...edit, draft: e.target.value })}
@@ -185,6 +206,7 @@ export function SecretariaSection({
                           ) : null}
                         </div>
                       </div>
+                      )}
                     </article>
                   );
                 })

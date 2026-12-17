@@ -133,28 +133,36 @@ export function ReceiptsSection({
             ))}
           </div>
 
-          {identified.length === 0 ? (
-            <p className="rounded-md border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground">
-              Cap justificant amb aquest filtre.
+          <p className="text-xs text-muted-foreground tabular-nums" data-testid="receipts-shown">
+            {filter === "tots"
+              ? `Es mostren els ${views.length} justificants carregats.`
+              : `Amb aquest filtre: ${shown.length} de ${views.length} justificants carregats.`}
+          </p>
+
+          {/* The empty message stands alone: it never sits above or below rows that are shown. */}
+          {shown.length === 0 ? (
+            <p
+              data-testid="receipts-empty"
+              className="rounded-md border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground"
+            >
+              Cap justificant amb aquest filtre. N'hi ha {views.length} de carregats: tria «
+              {FILTER_LABELS.tots}» per veure'ls.
             </p>
           ) : (
-            <ReceiptsTable views={identified} testId="receipts-table" />
+            <>
+              {identified.length > 0 ? (
+                <ReceiptsTable views={identified} testId="receipts-table" />
+              ) : null}
+              {unidentified.length > 0 ? (
+                <div className="flex flex-col gap-3">
+                  <h3 className="font-display text-lg font-semibold text-foreground">
+                    Justificants sense identificar
+                  </h3>
+                  <ReceiptsTable views={unidentified} testId="receipts-unidentified" />
+                </div>
+              ) : null}
+            </>
           )}
-
-          <div className="flex flex-col gap-3">
-            <h3 className="font-display text-lg font-semibold text-foreground">
-              Justificants sense identificar
-            </h3>
-            {unidentified.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                {filter === "tots" || filter === "sense_identificar"
-                  ? "No n'hi ha cap."
-                  : "Cap amb aquest filtre."}
-              </p>
-            ) : (
-              <ReceiptsTable views={unidentified} testId="receipts-unidentified" />
-            )}
-          </div>
         </>
       )}
     </section>

@@ -601,7 +601,12 @@ describe("Secretaria AFA (bústia simulada)", () => {
     for (const mail of buildSampleMails()) {
       for (const category of MAIL_CATEGORY_ORDER) {
         const draft = buildDraft(mail, category);
+        if (category === "publicitat") {
+          expect(draft).toBe("");
+          continue;
+        }
         expect(draft.startsWith(DRAFT_MARK)).toBe(true);
+        expect(draft.endsWith("\n\nSalutacions,\nSecretaria AFA (demo amb dades inventades)")).toBe(true);
         expect(draft).not.toMatch(/https?:|www\.|@/);
         expect(draft).not.toMatch(/hem rebut (el|l'|la) (pagament|ingrés|transferència)|consta com a pagad|està pagad|confirmem/i);
       }
@@ -625,6 +630,62 @@ describe("Secretaria AFA (bústia simulada)", () => {
     expect(byId(views, "COR-004").categoryEdited).toBe(true);
     expect(byId(views, "COR-003").draft).toBe("Text meu");
     expect(byId(views, "COR-003").draftEdited).toBe(true);
+  });
+
+  it("keeps the six family mails and adds four invented ones in «Centre» and «Publicitat»", () => {
+    const views = viewMails(buildSampleMails(), {});
+    expect(views).toHaveLength(10);
+    expect(views.filter((v) => v.category === "centre").map((v) => v.mail.id)).toEqual(["COR-007", "COR-008"]);
+    expect(views.filter((v) => v.category === "publicitat").map((v) => v.mail.id)).toEqual(["COR-009", "COR-010"]);
+    expect(MAIL_CATEGORY_ORDER).toContain("centre");
+    expect(MAIL_CATEGORY_ORDER).toContain("publicitat");
+    for (const v of views) expect(`${v.mail.sender} ${v.mail.subject} ${v.mail.body}`).not.toMatch(/https?:|www\.|@|\.(cat|com|org|es)\b/);
+  });
+
+  it("highlights the date and agenda of a meeting and drafts a reply that depends on the board", () => {
+    const v = byId(viewMails(buildSampleMails(), {}), "COR-007");
+    expect(v.highlights).toEqual([
+      { label: "Data", value: "dimecres 20 de gener de 2027" },
+      { label: "Ordre del dia", value: "ús del gimnàs per a extraescolars, calendari de festes i incidències del menjador" },
+    ]);
+    expect(v.draft).toContain("dimecres 20 de gener de 2027");
+    expect(v.draft).toContain("depèn de la disponibilitat de la junta");
+    expect(v.draft).toContain("no confirma l'assistència");
+    expect(v.draft).not.toMatch(/hi assistirem|confirmem/i);
+  });
+
+  it("highlights the date and timetable of a circular and proposes a text to review before spreading", () => {
+    const v = byId(viewMails(buildSampleMails(), {}), "COR-008");
+    expect(v.highlights).toEqual([
+      { label: "Data", value: "22 de gener de 2027" },
+      { label: "Horari", value: "de 9.00 a 13.30" },
+    ]);
+    expect(v.draft).toContain("per revisar abans de difondre");
+    expect(v.draft).toContain("jornada intensiva el 22 de gener de 2027. Horari: de 9.00 a 13.30.");
+    expect(v.draft).toContain("fictici");
+  });
+
+  it("generates nothing to send for advertising, and infers no expiry date for the insurance offer", () => {
+    const views = viewMails(buildSampleMails(), {});
+    const offer = byId(views, "COR-009");
+    expect(offer.draft).toBe("");
+    expect(offer.draftEdited).toBe(false);
+    expect(offer.advice).toContain("No cal resposta");
+    const insurance = byId(views, "COR-010");
+    expect(insurance.draft).toBe("");
+    expect(insurance.advice).toContain("només si s'acosta el venciment");
+    expect(insurance.advice).not.toMatch(/\d/);
+    expect(byId(views, "COR-001").advice).toBeNull();
+  });
+
+  it("keeps a hand-written draft word for word when the mail is moved to «Publicitat» and re-synced", () => {
+    const mine = "Text meu\n\n\nSignat a mà";
+    const edits: Record<string, MailEdit> = { "COR-003": { category: "publicitat", draft: mine } };
+    const again = mergeMails(mergeMails([], buildSampleMails()).mails, buildSampleMails());
+    const v = byId(viewMails(again.mails, edits), "COR-003");
+    expect(v.category).toBe("publicitat");
+    expect(v.draft).toBe(mine);
+    expect(v.draftEdited).toBe(true);
   });
 
   it("points the receipt mail at a receipt that has no income, without touching the accounts", async () => {

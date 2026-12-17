@@ -302,11 +302,11 @@ export function TresoreriaApp({
               Demo · dades inventades
             </p>
             <h1 className="mt-1 font-display text-4xl font-semibold tracking-tight text-foreground sm:text-5xl">
-              Tresoreria AFA
+              Tresoreria + Secretaria AFA
             </h1>
             <p className="mt-2 max-w-xl text-sm text-muted-foreground">
               Comprova les quotes i ordena els moviments bancaris en tres passos: importa, revisa i
-              exporta. Inclou «Secretaria AFA», una bústia simulada amb esborranys de resposta.
+              exporta. A «Secretaria», una bústia simulada amb classificació suggerida i esborranys de resposta.
             </p>
           </div>
           <p className="flex max-w-xs items-start gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs text-muted-foreground">
