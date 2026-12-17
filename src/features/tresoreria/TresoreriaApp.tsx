@@ -34,6 +34,8 @@ import {
   splitLinkError,
 } from "./receipts";
 import { SAMPLE_QUOTA_EUROS } from "./sample-data";
+import { buildSampleMails, mergeMails, viewMails, type Mail, type MailEdit } from "./secretaria";
+import { SecretariaSection } from "./SecretariaSection";
 import {
   CATEGORY_LABELS,
   MATCH_LABELS,
@@ -122,6 +124,10 @@ export function TresoreriaApp({
   // Movements a sync must leave alone for the rest of the session.
   const [autoBlocked, setAutoBlocked] = useState<Record<string, AutoBlock>>({});
   const [receiptsNotice, setReceiptsNotice] = useState<string | null>(null);
+  // Simulated inbox. The secretary's edits are keyed by mail id, so a new sync never touches them.
+  const [mails, setMails] = useState<Mail[]>([]);
+  const [mailEdits, setMailEdits] = useState<Record<string, MailEdit>>({});
+  const mailViews = useMemo(() => viewMails(mails, mailEdits), [mails, mailEdits]);
 
   const parsedQuota = parseAmountText(quotaText);
   const quotaCents = parsedQuota !== null && parsedQuota > 0 ? parsedQuota : null;
@@ -163,6 +169,13 @@ export function TresoreriaApp({
     const auto = applyAutoConfirmations(keepValidAuto(decisions, nextPlans), nextPlans, autoBlocked);
     setReceipts(merged.receipts);
     setDecisions(auto.decisions);
+    // Same button, same sync: the invented inbox is merged by id and its edits are left alone.
+    const inbox = mergeMails(mails, buildSampleMails());
+    setMails(inbox.mails);
+    const mailText =
+      inbox.added > 0
+        ? ` Bústia simulada: s'han afegit ${inbox.added} correus de mostra.`
+        : ` Cap correu nou: els ${inbox.mails.length} de mostra ja hi eren i es conserven les teves edicions.`;
     const added =
       merged.added > 0
         ? `S'han afegit ${merged.added} justificants de mostra.`
@@ -175,7 +188,7 @@ export function TresoreriaApp({
       auto.respected > 0
         ? ` ${auto.respected} ${auto.respected === 1 ? "ingrés no s'ha tocat perquè la tresorera ja l'havia decidit o desfet" : "ingressos no s'han tocat perquè la tresorera ja els havia decidit o desfet"}.`
         : "";
-    setReceiptsNotice(`Simulació: ${added}${confirmed}${respected}`);
+    setReceiptsNotice(`Simulació: ${added}${confirmed}${respected}${mailText}`);
   }
 
   async function importMovements(file: File) {
@@ -236,6 +249,8 @@ export function TresoreriaApp({
     setExportNotice(null);
     setReceipts([]);
     setReceiptsNotice(null);
+    setMails([]);
+    setMailEdits({});
     // Undone automatic confirmations stay undone until the tab closes.
     setAutoBlocked((prev) => Object.fromEntries(Object.entries(prev).filter(([, v]) => v === "desfet")));
   }
@@ -276,7 +291,7 @@ export function TresoreriaApp({
     return true;
   });
   const pendingCount = resolved.filter((r) => r.effectiveCategory === "pendent").length;
-  const hasData = movements.length > 0 || students.length > 0 || receipts.length > 0;
+  const hasData = movements.length > 0 || students.length > 0 || receipts.length > 0 || mails.length > 0;
 
   return (
     <div className="min-h-screen bg-background">
@@ -291,7 +306,7 @@ export function TresoreriaApp({
             </h1>
             <p className="mt-2 max-w-xl text-sm text-muted-foreground">
               Comprova les quotes i ordena els moviments bancaris en tres passos: importa, revisa i
-              exporta.
+              exporta. Inclou «Secretaria AFA», una bústia simulada amb esborranys de resposta.
             </p>
           </div>
           <p className="flex max-w-xs items-start gap-2 rounded-md border border-border bg-muted px-3 py-2 text-xs text-muted-foreground">
@@ -497,6 +512,12 @@ export function TresoreriaApp({
             </div>
           )}
         </Step>
+
+        <SecretariaSection
+          views={mailViews}
+          receiptViews={receiptViews}
+          onEdit={(id, edit) => setMailEdits((prev) => ({ ...prev, [id]: edit }))}
+        />
       </main>
     </div>
   );

@@ -23,6 +23,16 @@ import {
   reconcileReceipts,
   splitLinkError,
 } from "@/features/tresoreria/receipts";
+import {
+  buildDraft,
+  buildSampleMails,
+  DRAFT_MARK,
+  MAIL_CATEGORY_ORDER,
+  mergeMails,
+  viewMails,
+  type MailEdit,
+  type MailView,
+} from "@/features/tresoreria/secretaria";
 import type { AutoBlock, Decision, Movement, Receipt, Student } from "@/features/tresoreria/types";
 
 async function loadSample(): Promise<{ movements: Movement[]; students: Student[] }> {
@@ -560,5 +570,70 @@ describe("Tresoreria AFA", () => {
         });
       });
     });
+  });
+});
+
+describe("Secretaria AFA (bústia simulada)", () => {
+  const byId = (views: MailView[], id: string) => {
+    const v = views.find((x) => x.mail.id === id);
+    if (!v) throw new Error(`missing ${id}`);
+    return v;
+  };
+
+  it("suggests a group with a short reason for each invented mail", () => {
+    const views = viewMails(buildSampleMails(), {});
+    expect(views.length).toBeGreaterThanOrEqual(4);
+    expect(byId(views, "COR-001").category).toBe("quotes");
+    expect(byId(views, "COR-002").category).toBe("altes");
+    expect(byId(views, "COR-003").category).toBe("consultes");
+    expect(byId(views, "COR-004").category).toBe("revisar");
+    for (const v of views) expect(v.suggestion.reason.length).toBeGreaterThan(10);
+  });
+
+  it("sends ambiguous mails to review instead of guessing", () => {
+    const views = viewMails(buildSampleMails(), {});
+    expect(byId(views, "COR-004").suggestion.reason).toContain("no diu alumne, curs ni porta justificant");
+    expect(byId(views, "COR-006").category).toBe("revisar");
+    expect(byId(views, "COR-006").suggestion.reason).toContain("Barreja temes");
+  });
+
+  it("never confirms a payment in a draft, and marks every draft as simulated", () => {
+    for (const mail of buildSampleMails()) {
+      for (const category of MAIL_CATEGORY_ORDER) {
+        const draft = buildDraft(mail, category);
+        expect(draft.startsWith(DRAFT_MARK)).toBe(true);
+        expect(draft).not.toMatch(/https?:|www\.|@/);
+        expect(draft).not.toMatch(/hem rebut (el|l'|la) (pagament|ingrés|transferència)|consta com a pagad|està pagad|confirmem/i);
+      }
+    }
+    expect(buildDraft(byId(viewMails(buildSampleMails(), {}), "COR-001").mail, "quotes")).toContain(
+      "Un justificant no acredita l'ingrés",
+    );
+  });
+
+  it("does not duplicate mails when the sync is repeated, and keeps edited groups and drafts", () => {
+    const first = mergeMails([], buildSampleMails());
+    const edits: Record<string, MailEdit> = {
+      "COR-004": { category: "quotes" },
+      "COR-003": { draft: "Text meu" },
+    };
+    const second = mergeMails(first.mails, buildSampleMails());
+    expect(second.added).toBe(0);
+    expect(second.mails).toHaveLength(first.mails.length);
+    const views = viewMails(second.mails, edits);
+    expect(byId(views, "COR-004").category).toBe("quotes");
+    expect(byId(views, "COR-004").categoryEdited).toBe(true);
+    expect(byId(views, "COR-003").draft).toBe("Text meu");
+    expect(byId(views, "COR-003").draftEdited).toBe(true);
+  });
+
+  it("points the receipt mail at a receipt that has no income, without touching the accounts", async () => {
+    const { movements, students } = await loadSample();
+    const results = reconcileReceipts(buildSampleReceipts(), students, movements);
+    const mail = byId(viewMails(buildSampleMails(), {}), "COR-001").mail;
+    expect(results.find((r) => r.receipt.id === mail.receiptId)?.status).toBe("sense_ingres");
+    expect(movements).toHaveLength(15);
+    expect(movements.filter((m) => m.amountCents === 7000)).toHaveLength(1);
+    expect(movements.reduce((a, m) => a + m.amountCents, 0)).toBe(106595);
   });
 });

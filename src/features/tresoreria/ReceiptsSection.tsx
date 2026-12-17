@@ -83,12 +83,16 @@ export function ReceiptsSection({
       <div className="flex flex-col gap-3 rounded-md border border-dashed border-border bg-card p-5 sm:flex-row sm:items-center sm:justify-between">
         <p className="max-w-xl text-sm text-muted-foreground">
           <strong className="font-semibold text-foreground">Això és una simulació.</strong> No es
-          connecta a cap bústia ni a Gmail: carrega uns correus i justificants inventats, només en
-          memòria. No es desa ni s'envia res.
+          connecta a cap bústia ni a Gmail: carrega una bústia de correus inventats i els seus
+          justificants, només en memòria. No es desa ni s'envia res. Els correus surten a{" "}
+          <a href="#secretaria" className="font-medium text-primary underline underline-offset-4">
+            Secretaria
+          </a>
+          , al final de la pàgina.
         </p>
         <Button variant="outline" onClick={onSync} className="shrink-0">
           <RefreshCw aria-hidden />
-          Sincronitza justificants de mostra
+          Sincronitza correus de mostra
         </Button>
       </div>
 
@@ -100,7 +104,7 @@ export function ReceiptsSection({
 
       {results.length === 0 ? (
         <p className="rounded-md border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-          Encara no hi ha justificants. Carrega els dos fitxers al pas 1 i sincronitza els de mostra.
+          Encara no hi ha justificants. Carrega els dos fitxers al pas 1 i prem «Sincronitza correus de mostra».
         </p>
       ) : (
         <>
