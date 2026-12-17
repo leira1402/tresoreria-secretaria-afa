@@ -7,8 +7,9 @@ import { formatDate } from "./matching";
 import {
   RECEIPT_STATUS_LABELS,
   RECEIPT_STATUS_ORDER,
-  type ReceiptResult,
+  type ReceiptOutcome,
   type ReceiptStatus,
+  type ReceiptView,
 } from "./types";
 
 const euro = new Intl.NumberFormat("ca-ES", { style: "currency", currency: "EUR" });
@@ -21,17 +22,27 @@ const STATUS_TONES: Record<ReceiptStatus, string> = {
   sense_identificar: "bg-alert-soft text-alert",
 };
 
+const OUTCOME_TONES: Record<ReceiptOutcome, string> = {
+  confirmat_auto: "bg-ok-soft text-ok",
+  desfet: "bg-warn-soft text-warn",
+  manual: "bg-secondary text-secondary-foreground",
+  triple_pendent: "bg-secondary text-secondary-foreground",
+  revisio: "bg-warn-soft text-warn",
+};
+
 export function ReceiptsSection({
-  results,
+  views,
   notice,
   onSync,
 }: {
-  results: ReceiptResult[];
+  views: ReceiptView[];
   notice: string | null;
   onSync: () => void;
 }) {
-  const identified = results.filter((r) => r.status !== "sense_identificar");
-  const unidentified = results.filter((r) => r.status === "sense_identificar");
+  const results = views.map((v) => v.result);
+  const identified = views.filter((v) => v.result.status !== "sense_identificar");
+  const unidentified = views.filter((v) => v.result.status === "sense_identificar");
+  const autoCount = views.filter((v) => v.outcome === "confirmat_auto").length;
 
   return (
     <section aria-labelledby="justificants" className="flex flex-col gap-5">
@@ -46,8 +57,10 @@ export function ReceiptsSection({
           </span>
         </div>
         <p className="mt-1 text-sm text-muted-foreground">
-          Creua justificants de pagament ficticis amb les inscripcions i els ingressos carregats. Només
-          informa: no confirma cap ingrés, no reparteix quotes i no canvia els totals.
+          Creua justificants de pagament ficticis amb les inscripcions i els ingressos carregats. En
+          sincronitzar, només es confirma sol un ingrés amb triple coincidència inequívoca (un sol
+          alumne, un sol ingrés i un sol justificant); es pot desfer al pas 2. La resta queda per
+          revisar. No es reparteix cap ingrés ni canvia cap import.
         </p>
       </div>
 
@@ -84,9 +97,12 @@ export function ReceiptsSection({
                 {results.filter((r) => r.status === s).length} · {RECEIPT_STATUS_LABELS[s]}
               </li>
             ))}
+            <li className="rounded-full bg-ok-soft px-3 py-1 font-medium text-ok" data-testid="receipts-auto-count">
+              {autoCount} · Confirmats automàticament
+            </li>
           </ul>
 
-          <ReceiptsTable results={identified} testId="receipts-table" />
+          <ReceiptsTable views={identified} testId="receipts-table" />
 
           <div className="flex flex-col gap-3">
             <h3 className="font-display text-lg font-semibold text-foreground">
@@ -95,7 +111,7 @@ export function ReceiptsSection({
             {unidentified.length === 0 ? (
               <p className="text-sm text-muted-foreground">No n'hi ha cap.</p>
             ) : (
-              <ReceiptsTable results={unidentified} testId="receipts-unidentified" />
+              <ReceiptsTable views={unidentified} testId="receipts-unidentified" />
             )}
           </div>
         </>
@@ -104,7 +120,7 @@ export function ReceiptsSection({
   );
 }
 
-function ReceiptsTable({ results, testId }: { results: ReceiptResult[]; testId: string }) {
+function ReceiptsTable({ views, testId }: { views: ReceiptView[]; testId: string }) {
   return (
     <div className="overflow-x-auto rounded-md border border-border bg-card">
       <table className="w-full min-w-[860px] border-collapse text-sm" data-testid={testId}>
@@ -119,7 +135,7 @@ function ReceiptsTable({ results, testId }: { results: ReceiptResult[]; testId: 
           </tr>
         </thead>
         <tbody>
-          {results.map((r) => (
+          {views.map(({ result: r, outcome, label, reason }) => (
             <tr key={r.receipt.id} data-testid="receipt-row" className="border-b border-border align-top last:border-b-0">
               <td className="px-3 py-3 font-medium whitespace-nowrap tabular-nums">{r.receipt.id}</td>
               <td className="px-3 py-3">
@@ -132,10 +148,15 @@ function ReceiptsTable({ results, testId }: { results: ReceiptResult[]; testId: 
               <td className="px-3 py-3 whitespace-nowrap tabular-nums">{formatDate(r.receipt.date)}</td>
               <td className="px-3 py-3 text-muted-foreground">{r.receipt.reference ?? "—"}</td>
               <td className="max-w-96 px-3 py-3">
-                <span className={cn("inline-block rounded-full px-2 py-0.5 text-xs font-semibold", STATUS_TONES[r.status])}>
-                  {RECEIPT_STATUS_LABELS[r.status]}
+                <span
+                  className={cn(
+                    "inline-block rounded-full px-2 py-0.5 text-xs font-semibold",
+                    outcome ? OUTCOME_TONES[outcome] : STATUS_TONES[r.status],
+                  )}
+                >
+                  {label}
                 </span>
-                <p className="mt-1 text-xs text-muted-foreground">{r.reason}</p>
+                <p className="mt-1 text-xs text-muted-foreground">{reason}</p>
                 {r.movement ? (
                   <p className="mt-1 text-xs text-foreground">
                     Ingrés: {formatDate(r.movement.date)} · {r.movement.concept} ·{" "}

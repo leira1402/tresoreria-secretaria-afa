@@ -1,4 +1,4 @@
-import { AlertTriangle, Check, Download, FileSpreadsheet, Lock, Undo2, Upload } from "lucide-react";
+import { AlertTriangle, Check, Download, FileSpreadsheet, Lock, Split, Undo2, Upload } from "lucide-react";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui/button";
@@ -21,11 +21,20 @@ import {
   resolveAll,
 } from "./matching";
 import { ReceiptsSection } from "./ReceiptsSection";
-import { buildSampleReceipts, mergeReceipts, reconcileReceipts } from "./receipts";
+import {
+  applyAutoConfirmations,
+  buildSampleReceipts,
+  describeReceipts,
+  keepValidAuto,
+  mergeReceipts,
+  planAutoConfirmations,
+  reconcileReceipts,
+} from "./receipts";
 import { SAMPLE_QUOTA_EUROS } from "./sample-data";
 import {
   CATEGORY_LABELS,
   MATCH_LABELS,
+  type AutoBlock,
   type CategoryId,
   type Decision,
   type MatchLevel,
@@ -99,8 +108,10 @@ export function TresoreriaApp({
   const [movementsNotice, setMovementsNotice] = useState<Notice | null>(null);
   const [studentsNotice, setStudentsNotice] = useState<Notice | null>(null);
   const [exportNotice, setExportNotice] = useState<Notice | null>(null);
-  // Simulated receipts: informative only, never written into movements or decisions.
+  // Simulated receipts. A sync may confirm an income only on an unambiguous triple match.
   const [receipts, setReceipts] = useState<Receipt[]>([]);
+  // Movements a sync must leave alone for the rest of the session.
+  const [autoBlocked, setAutoBlocked] = useState<Record<string, AutoBlock>>({});
   const [receiptsNotice, setReceiptsNotice] = useState<string | null>(null);
 
   const parsedQuota = parseAmountText(quotaText);
@@ -110,24 +121,50 @@ export function TresoreriaApp({
     () => proposeAll(movements, students, quotaCents),
     [movements, students, quotaCents],
   );
-  const resolved = useMemo(
-    () => resolveAll(movements, students, proposals, decisions),
-    [movements, students, proposals, decisions],
-  );
-  const totals = useMemo(() => computeTotals(resolved, movements), [resolved, movements]);
   const receiptResults = useMemo(
     () => reconcileReceipts(receipts, students, movements),
     [receipts, students, movements],
   );
+  const plans = useMemo(
+    () => planAutoConfirmations(receiptResults, students, proposals, quotaCents),
+    [receiptResults, students, proposals, quotaCents],
+  );
+  // An automatic confirmation only holds while its triple match does.
+  const activeDecisions = useMemo(() => keepValidAuto(decisions, plans), [decisions, plans]);
+  const resolved = useMemo(
+    () => resolveAll(movements, students, proposals, activeDecisions, quotaCents),
+    [movements, students, proposals, activeDecisions, quotaCents],
+  );
+  const totals = useMemo(() => computeTotals(resolved, movements), [resolved, movements]);
+  const receiptViews = useMemo(
+    () => describeReceipts(receiptResults, plans, activeDecisions, autoBlocked),
+    [receiptResults, plans, activeDecisions, autoBlocked],
+  );
 
   function syncSampleReceipts() {
     const merged = mergeReceipts(receipts, buildSampleReceipts());
-    setReceipts(merged.receipts);
-    setReceiptsNotice(
-      merged.added > 0
-        ? `Simulació: s'han afegit ${merged.added} justificants de mostra.`
-        : `Simulació: cap justificant nou. Els ${merged.receipts.length} de mostra ja hi eren i no s'ha duplicat res.`,
+    const nextPlans = planAutoConfirmations(
+      reconcileReceipts(merged.receipts, students, movements),
+      students,
+      proposals,
+      quotaCents,
     );
+    const auto = applyAutoConfirmations(keepValidAuto(decisions, nextPlans), nextPlans, autoBlocked);
+    setReceipts(merged.receipts);
+    setDecisions(auto.decisions);
+    const added =
+      merged.added > 0
+        ? `S'han afegit ${merged.added} justificants de mostra.`
+        : `Cap justificant nou: els ${merged.receipts.length} de mostra ja hi eren i no s'ha duplicat res.`;
+    const confirmed =
+      auto.applied > 0
+        ? ` ${auto.applied} ${auto.applied === 1 ? "ingrés confirmat" : "ingressos confirmats"} automàticament per triple coincidència; es poden desfer al pas 2.`
+        : " Cap confirmació automàtica nova.";
+    const respected =
+      auto.respected > 0
+        ? ` ${auto.respected} ${auto.respected === 1 ? "ingrés no s'ha tocat perquè la tresorera ja l'havia decidit o desfet" : "ingressos no s'han tocat perquè la tresorera ja els havia decidit o desfet"}.`
+        : "";
+    setReceiptsNotice(`Simulació: ${added}${confirmed}${respected}`);
   }
 
   async function importMovements(file: File) {
@@ -188,9 +225,15 @@ export function TresoreriaApp({
     setExportNotice(null);
     setReceipts([]);
     setReceiptsNotice(null);
+    // Undone automatic confirmations stay undone until the tab closes.
+    setAutoBlocked((prev) => Object.fromEntries(Object.entries(prev).filter(([, v]) => v === "desfet")));
   }
 
   function setDecision(id: string, decision: Decision | null) {
+    const undoesAuto = decision === null && Boolean(activeDecisions[id]?.auto);
+    setAutoBlocked((prev) =>
+      prev[id] === "desfet" ? prev : { ...prev, [id]: undoesAuto ? "desfet" : "manual" },
+    );
     setDecisions((prev) => {
       const next = { ...prev };
       if (decision) next[id] = decision;
@@ -201,7 +244,11 @@ export function TresoreriaApp({
 
   async function exportReview() {
     try {
-      downloadBlob(await buildExport(resolved, totals), "tresoreria-afa-revisio.xlsx");
+      const undoneIds = Object.keys(autoBlocked).filter((id) => autoBlocked[id] === "desfet");
+      downloadBlob(
+        await buildExport(resolved, totals, { receipts: receiptViews, undoneIds }),
+        "tresoreria-afa-revisio.xlsx",
+      );
       setExportNotice({
         kind: "ok",
         text: `S'ha generat l'Excel amb ${totals.count} moviments al teu navegador.`,
@@ -281,12 +328,12 @@ export function TresoreriaApp({
           </div>
         </Step>
 
-        <ReceiptsSection results={receiptResults} notice={receiptsNotice} onSync={syncSampleReceipts} />
+        <ReceiptsSection views={receiptViews} notice={receiptsNotice} onSync={syncSampleReceipts} />
 
         <Step
           number={2}
           title="Revisa"
-          intro="Cada ingrés queda pendent fins que el confirmes o el corregeixes. Res no es valida sol."
+          intro="Cada ingrés queda pendent fins que el confirmes o el corregeixes. Només es confirma sol, i es pot desfer, quan un justificant simulat dona una triple coincidència inequívoca."
         >
           <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
             <label className="flex flex-col gap-1 text-sm">
@@ -346,7 +393,14 @@ export function TresoreriaApp({
                   </thead>
                   <tbody>
                     {visible.map((r) => (
-                      <ReviewRow key={r.movement.id} r={r} students={students} onDecision={setDecision} />
+                      <ReviewRow
+                        key={r.movement.id}
+                        r={r}
+                        students={students}
+                        quotaCents={quotaCents}
+                        undone={autoBlocked[r.movement.id] === "desfet"}
+                        onDecision={setDecision}
+                      />
                     ))}
                     {visible.length === 0 ? (
                       <tr>
@@ -365,7 +419,7 @@ export function TresoreriaApp({
         <Step
           number={3}
           title="Exporta"
-          intro="Un Excel amb una fila per moviment i els totals per categoria, pendents inclosos."
+          intro="Un Excel amb una fila per moviment i els totals per categoria, pendents inclosos, més fulls a part amb les assignacions conjuntes, la traçabilitat i els justificants."
         >
           {movements.length === 0 ? (
             <EmptyState>Els totals apareixeran quan hi hagi moviments importats.</EmptyState>
@@ -570,13 +624,21 @@ const selectClass =
 function ReviewRow({
   r,
   students,
+  quotaCents,
+  undone,
   onDecision,
 }: {
   r: ResolvedMovement;
   students: Student[];
+  quotaCents: number | null;
+  undone: boolean;
   onDecision: (id: string, decision: Decision | null) => void;
 }) {
   const { movement: m, proposal: p } = r;
+  const split = r.split;
+  // Only an income of exactly two fees can be split, and only by hand.
+  const canSplit = quotaCents !== null && m.amountCents === quotaCents * 2;
+  const sorted = [...students].sort((a, b) => a.name.localeCompare(b.name, "ca"));
   const suggested = students.filter((s) => p.candidateIds.includes(s.id));
   const others = students
     .filter((s) => !p.candidateIds.includes(s.id))
@@ -649,7 +711,56 @@ function ReviewRow({
               </option>
             ))}
           </select>
-          {r.category === "quotes" ? (
+          {split ? (
+            <div data-testid="split-editor" className="flex flex-col gap-1.5 rounded-md border border-dashed border-border p-2">
+              <p className="text-xs font-semibold text-foreground">Ingrés conjunt: dues quotes</p>
+              {split.map((part, i) => (
+                <label key={i} className="flex flex-col gap-0.5 text-xs text-muted-foreground">
+                  <span>
+                    Quota {i + 1} · <span className="tabular-nums">{formatEuro(part.amountCents)}</span>
+                  </span>
+                  <select
+                    aria-label={`Alumne de la quota ${i + 1}`}
+                    className={selectClass}
+                    value={part.studentId ?? ""}
+                    disabled={r.confirmed}
+                    onChange={(e) =>
+                      onDecision(m.id, {
+                        category: "quotes",
+                        studentId: null,
+                        confirmed: false,
+                        split: split.map((other, j) =>
+                          j === i ? { ...other, studentId: e.target.value === "" ? null : e.target.value } : other,
+                        ),
+                      })
+                    }
+                  >
+                    <option value="">Sense alumne assignat</option>
+                    {sorted.map(option)}
+                  </select>
+                </label>
+              ))}
+              <p className="text-xs text-muted-foreground tabular-nums">
+                {split.map((part) => formatEuro(part.amountCents)).join(" + ")} ={" "}
+                {formatEuro(split.reduce((a, part) => a + part.amountCents, 0))} · continua sent un sol
+                moviment de {formatEuro(m.amountCents)}
+              </p>
+              {r.splitError && !r.confirmed ? (
+                <p className="text-xs font-medium text-alert" data-testid="split-error">
+                  {r.splitError}
+                </p>
+              ) : null}
+              {!r.confirmed ? (
+                <button
+                  type="button"
+                  className="self-start text-xs font-medium text-primary underline underline-offset-4 hover:text-foreground"
+                  onClick={() => onDecision(m.id, { category: "quotes", studentId: null, confirmed: false })}
+                >
+                  Treu el repartiment
+                </button>
+              ) : null}
+            </div>
+          ) : r.category === "quotes" ? (
             <select
               aria-label="Alumne"
               className={selectClass}
@@ -668,10 +779,37 @@ function ReviewRow({
               {others.length > 0 ? <optgroup label="Tots els alumnes">{others.map(option)}</optgroup> : null}
             </select>
           ) : null}
+          {canSplit && !split && !r.confirmed && quotaCents !== null ? (
+            <Button
+              variant="outline"
+              size="sm"
+              className="self-start"
+              onClick={() =>
+                onDecision(m.id, {
+                  category: "quotes",
+                  studentId: null,
+                  confirmed: false,
+                  split: [
+                    { studentId: null, amountCents: quotaCents },
+                    { studentId: null, amountCents: quotaCents },
+                  ],
+                })
+              }
+            >
+              <Split aria-hidden />
+              Reparteix en dues quotes
+            </Button>
+          ) : null}
         </div>
       </td>
       <td className="w-52 px-3 py-3">
         <p className={cn("text-xs", r.confirmed ? "font-semibold text-ok" : "text-muted-foreground")}>{r.status}</p>
+        {r.auto ? <p className="mt-1 text-xs text-muted-foreground">{r.auto.reason}</p> : null}
+        {undone && !r.confirmed ? (
+          <p className="mt-1 text-xs text-warn">
+            Confirmació automàtica desfeta: no es tornarà a validar sola en aquesta sessió.
+          </p>
+        ) : null}
         <div className="mt-1.5">
           {r.confirmed ? (
             <Button variant="outline" size="sm" onClick={() => onDecision(m.id, null)}>
@@ -684,13 +822,20 @@ function ReviewRow({
                 size="sm"
                 disabled={!r.canConfirm}
                 onClick={() =>
-                  onDecision(m.id, { category: r.category, studentId: r.studentId, confirmed: true })
+                  onDecision(m.id, {
+                    category: r.category,
+                    studentId: r.studentId,
+                    confirmed: true,
+                    ...(split ? { split } : {}),
+                  })
                 }
               >
                 <Check aria-hidden />
                 Confirma
               </Button>
-              {!r.canConfirm && r.category === "quotes" ? (
+              {r.blockReason ? (
+                <p className="mt-1 text-xs text-alert">{r.blockReason}</p>
+              ) : !r.canConfirm && r.category === "quotes" && !split ? (
                 <p className="mt-1 text-xs text-muted-foreground">Tria l'alumne per poder confirmar la quota.</p>
               ) : null}
             </>

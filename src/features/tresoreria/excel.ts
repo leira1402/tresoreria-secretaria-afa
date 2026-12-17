@@ -6,6 +6,7 @@ import { SAMPLE_MOVEMENTS, SAMPLE_STUDENTS } from "./sample-data";
 import {
   CATEGORY_LABELS,
   type Movement,
+  type ReceiptView,
   type ResolvedMovement,
   type Student,
   type Totals,
@@ -261,7 +262,17 @@ export async function buildSampleStudents(): Promise<ArrayBuffer> {
   return write(wb);
 }
 
-export async function buildExport(resolved: ResolvedMovement[], totals: Totals): Promise<ArrayBuffer> {
+/** Receipts and undone automatic confirmations, exported next to the movements for traceability. */
+export interface ExportTrace {
+  receipts: ReceiptView[];
+  undoneIds: string[];
+}
+
+export async function buildExport(
+  resolved: ResolvedMovement[],
+  totals: Totals,
+  trace: ExportTrace = { receipts: [], undoneIds: [] },
+): Promise<ArrayBuffer> {
   const ExcelJS = await loadExcel();
   const wb = new ExcelJS.Workbook();
 
@@ -290,14 +301,22 @@ export async function buildExport(resolved: ResolvedMovement[], totals: Totals):
   );
   for (const r of resolved) {
     const m = r.movement;
-    const student = r.confirmed && r.effectiveCategory === "quotes" ? r.student : null;
+    // A joint income stays one row with its whole amount; its two students share the cells.
+    const feeStudents =
+      r.confirmed && r.effectiveCategory === "quotes"
+        ? r.split
+          ? r.assignments.map((a) => a.student)
+          : r.student
+            ? [r.student]
+            : []
+        : [];
     const row = ws.addRow([
       isoToDate(m.date),
       m.concept,
       CATEGORY_LABELS[r.effectiveCategory],
       r.status,
-      student?.name ?? null,
-      student?.course ?? null,
+      feeStudents.length > 0 ? feeStudents.map((s) => s.name).join(" + ") : null,
+      feeStudents.length > 0 ? feeStudents.map((s) => s.course).join(" + ") : null,
       m.amountCents >= 0 ? m.amountCents / 100 : null,
       m.amountCents < 0 ? -m.amountCents / 100 : null,
     ]);
@@ -356,6 +375,145 @@ export async function buildExport(resolved: ResolvedMovement[], totals: Totals):
     ]),
   );
   ts.addRow(["Els totals quadren amb els moviments importats", totals.balanced ? "Sí" : "No"]);
+
+  // Informative sheets. None of them adds to the totals above.
+  const js = wb.addWorksheet("Assignacions conjuntes");
+  js.columns = [{ width: 12 }, { width: 58 }, { width: 20 }, { width: 28 }, { width: 10 }, { width: 22 }];
+  styleHeader(
+    js.addRow([
+      "Data",
+      "Concepte original",
+      "Import del moviment",
+      "Alumne",
+      "Curs",
+      "Quota assignada (informativa)",
+    ]),
+  );
+  for (const r of resolved) {
+    if (!r.confirmed || !r.split) continue;
+    for (const a of r.assignments) {
+      const row = js.addRow([
+        isoToDate(r.movement.date),
+        r.movement.concept,
+        r.movement.amountCents / 100,
+        a.student.name,
+        a.student.course,
+        a.amountCents / 100,
+      ]);
+      row.getCell(1).numFmt = DATE_FORMAT;
+      row.getCell(3).numFmt = MONEY_FORMAT;
+      row.getCell(6).numFmt = MONEY_FORMAT;
+    }
+  }
+  js.addRow([]);
+  js.addRow([
+    null,
+    "Cada ingrés conjunt és un sol moviment al full «Moviments» i als totals. Aquestes quotes ja hi són incloses: no s'han de tornar a sumar.",
+  ]);
+
+  const undone = new Set(trace.undoneIds);
+  const tr = wb.addWorksheet("Traçabilitat");
+  tr.columns = [
+    { width: 12 },
+    { width: 58 },
+    { width: 44 },
+    { width: 40 },
+    { width: 12 },
+    { width: 90 },
+    { width: 26 },
+    { width: 8 },
+  ];
+  styleHeader(
+    tr.addRow([
+      "Data",
+      "Concepte original",
+      "Estat de revisió",
+      "Origen de la decisió",
+      "Justificant",
+      "Motiu",
+      "Fitxer d'origen",
+      "Fila",
+    ]),
+  );
+  for (const r of resolved) {
+    const wasUndone = undone.has(r.movement.id);
+    let origin: string;
+    let reason = r.proposal.reason;
+    if (r.auto) {
+      origin = "Automàtica (triple coincidència)";
+      reason = r.auto.reason;
+    } else if (r.confirmed) {
+      origin = wasUndone ? "Automàtica desfeta; després confirmada a mà" : "Manual (tresorera)";
+      reason = r.split
+        ? `Repartiment manual en dues quotes: ${r.assignments.map((a) => a.student.name).join(" + ")}.`
+        : "Confirmat a mà per la tresorera.";
+    } else if (wasUndone) {
+      origin = "Automàtica desfeta per la tresorera: a revisió";
+    } else if (r.effectiveCategory !== "pendent") {
+      origin = "Regla de categoria";
+    } else {
+      origin = "Pendent de revisió";
+    }
+    const row = tr.addRow([
+      isoToDate(r.movement.date),
+      r.movement.concept,
+      r.status,
+      origin,
+      r.auto?.receiptId ?? null,
+      reason,
+      r.movement.fileName,
+      r.movement.row,
+    ]);
+    row.getCell(1).numFmt = DATE_FORMAT;
+  }
+
+  const receiptSheet = (name: string, views: ReceiptView[]) => {
+    const rs = wb.addWorksheet(name);
+    rs.columns = [
+      { width: 10 },
+      { width: 28 },
+      { width: 10 },
+      { width: 12 },
+      { width: 12 },
+      { width: 22 },
+      { width: 44 },
+      { width: 90 },
+      { width: 58 },
+    ];
+    styleHeader(
+      rs.addRow([
+        "ID",
+        "Nom complet",
+        "Curs",
+        "Import del justificant",
+        "Data",
+        "Referència",
+        "Estat del justificant",
+        "Motiu",
+        "Ingrés relacionat",
+      ]),
+    );
+    for (const v of views) {
+      const { receipt, movement } = v.result;
+      const row = rs.addRow([
+        receipt.id,
+        receipt.fullName,
+        receipt.course === "" ? null : receipt.course,
+        receipt.amountCents / 100,
+        isoToDate(receipt.date),
+        receipt.reference,
+        v.label,
+        v.reason,
+        movement ? `${formatDate(movement.date)} · ${movement.concept}` : null,
+      ]);
+      row.getCell(4).numFmt = MONEY_FORMAT;
+      row.getCell(5).numFmt = DATE_FORMAT;
+    }
+  };
+  const byStatus = (wanted: string[]) => trace.receipts.filter((v) => wanted.includes(v.result.status));
+  receiptSheet("Justificants", byStatus(["coincidencia", "per_revisar"]));
+  receiptSheet("Justificants sense ingrés", byStatus(["sense_ingres"]));
+  receiptSheet("Justificants sense identificar", byStatus(["sense_identificar"]));
 
   return write(wb);
 }

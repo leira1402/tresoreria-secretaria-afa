@@ -1,8 +1,20 @@
-// Pure rules for the simulated receipts. Phase 1 only reports a status: it never confirms,
-// splits or changes movements, decisions or totals.
+// Pure rules for the simulated receipts. reconcileReceipts only reports a status. A sync may
+// then confirm an income on its own, reversibly, only on an unambiguous triple match; it never
+// splits an income or changes a movement or a total amount.
 import { courseMatcher, nameTokens, normalize } from "./matching";
 import { SAMPLE_RECEIPTS } from "./sample-data";
-import type { Movement, Receipt, ReceiptResult, Student } from "./types";
+import {
+  RECEIPT_STATUS_LABELS,
+  type AutoBlock,
+  type AutoPlan,
+  type Decision,
+  type Movement,
+  type Proposal,
+  type Receipt,
+  type ReceiptResult,
+  type ReceiptView,
+  type Student,
+} from "./types";
 
 export function buildSampleReceipts(): Receipt[] {
   return SAMPLE_RECEIPTS.map((r) => ({
@@ -180,6 +192,202 @@ export function reconcileReceipts(
       movement,
       status: "coincidencia",
       reason: "El nom i el curs identifiquen un sol alumne, i un sol ingrés amb el mateix import l'anomena.",
+    };
+  });
+}
+
+// ---- Phase 2: reversible automatic confirmation, only on an unambiguous triple match ----
+
+/** How far apart the receipt date and the bank date may be and still agree. */
+export const RECEIPT_DATE_TOLERANCE_DAYS = 3;
+
+const REF_RE = /(?<![a-z0-9])ref(?:erencia)?\s*0*(\d+)(?![a-z0-9])/g;
+
+/** Explicit reference codes such as "REF-0003". Generic text ("Quota AFA 2026-27") yields none. */
+export function referenceCodes(text: string): string[] {
+  return [...normalize(text).matchAll(REF_RE)].map((m) => m[1] ?? "").filter((c) => c !== "");
+}
+
+function dayDiff(a: string, b: string): number {
+  return Math.abs(Date.parse(`${a}T00:00:00Z`) - Date.parse(`${b}T00:00:00Z`)) / 86_400_000;
+}
+
+/**
+ * Decides, for every receipt that lines up with one student and one income, whether the three
+ * sources agree without any doubt. The amount alone never qualifies: the bank concept must name
+ * the student with full name and course, and every other available datum must agree.
+ */
+export function planAutoConfirmations(
+  results: ReceiptResult[],
+  students: Student[],
+  proposals: Map<string, Proposal>,
+  quotaCents: number | null,
+): Map<string, AutoPlan> {
+  const nameCounts = new Map<string, number>();
+  for (const s of students) nameCounts.set(normalize(s.name), (nameCounts.get(normalize(s.name)) ?? 0) + 1);
+  const perMovement = new Map<string, number>();
+  const perStudent = new Map<string, number>();
+  for (const r of results) {
+    if (r.movement) perMovement.set(r.movement.id, (perMovement.get(r.movement.id) ?? 0) + 1);
+    if (r.student) perStudent.set(r.student.id, (perStudent.get(r.student.id) ?? 0) + 1);
+  }
+
+  const plans = new Map<string, AutoPlan>();
+  for (const r of results) {
+    const { receipt, student, movement } = r;
+    if (r.status !== "coincidencia" || !student || !movement) continue;
+    const proposal = proposals.get(movement.id);
+    const words = new Set(normalize(movement.concept).split(" "));
+    const receiptRefs = receipt.reference ? referenceCodes(receipt.reference) : [];
+    const bankRefs = referenceCodes(movement.concept);
+    const sameRefs =
+      receiptRefs.every((c) => bankRefs.includes(c)) && bankRefs.every((c) => receiptRefs.includes(c));
+
+    let fail: string | null = null;
+    if (quotaCents === null) {
+      fail = "Cal indicar l'import de la quota per poder validar cap ingrés.";
+    } else if ((nameCounts.get(normalize(student.name)) ?? 0) > 1) {
+      fail = "Hi ha més d'un alumne amb aquest nom (homònim).";
+    } else if ((perStudent.get(student.id) ?? 0) > 1) {
+      fail = "Hi ha més d'un justificant per a aquest alumne.";
+    } else if ((perMovement.get(movement.id) ?? 0) > 1) {
+      fail = "Més d'un justificant apunta al mateix ingrés.";
+    } else if (receipt.amountCents !== quotaCents || movement.amountCents !== quotaCents) {
+      fail = `L'import no és el d'una quota (${euros(quotaCents)}).`;
+    } else if (!proposal || proposal.duplicate) {
+      fail = "L'ingrés és un possible duplicat.";
+    } else if (
+      proposal.match !== "clara" ||
+      proposal.studentId !== student.id ||
+      !nameTokens(student.name).every((t) => words.has(t))
+    ) {
+      fail = "El concepte del banc no identifica inequívocament l'alumne amb el nom complet i el curs.";
+    } else if (dayDiff(receipt.date, movement.date) > RECEIPT_DATE_TOLERANCE_DAYS) {
+      fail = `La data del justificant i la de l'ingrés disten més de ${RECEIPT_DATE_TOLERANCE_DAYS} dies.`;
+    } else if (receiptRefs.length > 0 && bankRefs.length > 0 && !sameRefs) {
+      fail = "La referència del justificant no és la que consta al concepte del banc.";
+    }
+
+    if (fail !== null) {
+      plans.set(receipt.id, { eligible: false, reason: fail });
+      continue;
+    }
+    const refNote = receiptRefs.length > 0 && bankRefs.length > 0 ? ", data i referència" : " i data";
+    plans.set(receipt.id, {
+      eligible: true,
+      movementId: movement.id,
+      studentId: student.id,
+      reason: `Triple coincidència: un sol alumne (${student.name}, ${student.course}), un sol ingrés que el concepte del banc identifica amb nom complet i curs, i un sol justificant (${receipt.id}) que hi concorda en import${refNote}.`,
+    });
+  }
+  return plans;
+}
+
+function hasConfirmedFee(decisions: Record<string, Decision>, studentId: string, exceptId: string): boolean {
+  return Object.entries(decisions).some(
+    ([id, d]) =>
+      id !== exceptId &&
+      d.confirmed &&
+      d.category === "quotes" &&
+      (d.split ? d.split.some((p) => p.studentId === studentId) : d.studentId === studentId),
+  );
+}
+
+/** Drops automatic confirmations whose triple match no longer holds (new files, another fee amount...). */
+export function keepValidAuto(
+  decisions: Record<string, Decision>,
+  plans: Map<string, AutoPlan>,
+): Record<string, Decision> {
+  const next: Record<string, Decision> = {};
+  for (const [id, d] of Object.entries(decisions)) {
+    if (d.auto) {
+      const plan = plans.get(d.auto.receiptId);
+      if (!plan || !plan.eligible || plan.movementId !== id || plan.studentId !== d.studentId) continue;
+    }
+    next[id] = d;
+  }
+  return next;
+}
+
+/**
+ * Adds the automatic confirmations of a sync. Never touches a movement that already has a decision,
+ * that the treasurer has handled by hand, or whose automatic confirmation was undone this session.
+ */
+export function applyAutoConfirmations(
+  decisions: Record<string, Decision>,
+  plans: Map<string, AutoPlan>,
+  blocked: Record<string, AutoBlock>,
+): { decisions: Record<string, Decision>; applied: number; respected: number } {
+  const next = { ...decisions };
+  let applied = 0;
+  let respected = 0;
+  for (const [receiptId, plan] of plans) {
+    if (!plan.eligible) continue;
+    const existing = next[plan.movementId];
+    if (existing?.auto?.receiptId === receiptId) continue;
+    if (existing || blocked[plan.movementId] || hasConfirmedFee(next, plan.studentId, plan.movementId)) {
+      respected += 1;
+      continue;
+    }
+    next[plan.movementId] = {
+      category: "quotes",
+      studentId: plan.studentId,
+      confirmed: true,
+      auto: { receiptId, reason: plan.reason },
+    };
+    applied += 1;
+  }
+  return { decisions: next, applied, respected };
+}
+
+/** What each receipt ended up as, with the reason shown to the treasurer and exported. */
+export function describeReceipts(
+  results: ReceiptResult[],
+  plans: Map<string, AutoPlan>,
+  decisions: Record<string, Decision>,
+  blocked: Record<string, AutoBlock>,
+): ReceiptView[] {
+  return results.map((result): ReceiptView => {
+    const plan = plans.get(result.receipt.id);
+    if (!plan) {
+      return { result, outcome: null, label: RECEIPT_STATUS_LABELS[result.status], reason: result.reason };
+    }
+    if (!plan.eligible) {
+      return { result, outcome: "revisio", label: "Per revisar: sense triple coincidència", reason: plan.reason };
+    }
+    const decision = decisions[plan.movementId];
+    if (decision?.auto?.receiptId === result.receipt.id) {
+      return { result, outcome: "confirmat_auto", label: "Confirmat automàticament", reason: plan.reason };
+    }
+    if (blocked[plan.movementId] === "desfet") {
+      return {
+        result,
+        outcome: "desfet",
+        label: "Desfet per la tresorera: a revisió",
+        reason: "La confirmació automàtica s'ha desfet. No es tornarà a validar sola durant aquesta sessió.",
+      };
+    }
+    if (decision || blocked[plan.movementId] === "manual") {
+      return {
+        result,
+        outcome: "manual",
+        label: "Decisió manual de la tresorera",
+        reason: "La tresorera ha decidit aquest ingrés a mà i la sincronització no el toca.",
+      };
+    }
+    if (hasConfirmedFee(decisions, plan.studentId, plan.movementId)) {
+      return {
+        result,
+        outcome: "revisio",
+        label: "Per revisar: sense triple coincidència",
+        reason: "L'alumne ja té una quota confirmada en un altre moviment.",
+      };
+    }
+    return {
+      result,
+      outcome: "triple_pendent",
+      label: "Triple coincidència: es confirmarà en sincronitzar",
+      reason: plan.reason,
     };
   });
 }

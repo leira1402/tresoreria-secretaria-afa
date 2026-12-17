@@ -53,10 +53,30 @@ export interface Proposal {
   needsConfirmation: boolean;
 }
 
+/** One fee inside a joint income that the treasurer splits by hand. */
+export interface SplitPart {
+  studentId: string | null;
+  amountCents: number;
+}
+
+/** Set only on confirmations made by a sync, so they can be told apart and undone. */
+export interface AutoInfo {
+  receiptId: string;
+  reason: string;
+}
+
 export interface Decision {
   category: CategoryId;
   studentId: string | null;
   confirmed: boolean;
+  /** Manual split of one joint income into fees. The movement itself stays whole. */
+  split?: SplitPart[];
+  auto?: AutoInfo;
+}
+
+export interface Assignment {
+  student: Student;
+  amountCents: number;
 }
 
 export interface ResolvedMovement {
@@ -71,6 +91,14 @@ export interface ResolvedMovement {
   /** Category the movement counts under in totals and export. */
   effectiveCategory: CategoryId;
   status: string;
+  /** Manual split being edited or confirmed, if any. */
+  split: SplitPart[] | null;
+  splitError: string | null;
+  /** Students of the split with their part. Informative: the amount is counted once, in the movement. */
+  assignments: Assignment[];
+  auto: AutoInfo | null;
+  /** Why a fee cannot be confirmed even though a student is chosen. */
+  blockReason: string | null;
 }
 
 export interface CategoryTotal {
@@ -127,4 +155,22 @@ export interface ReceiptResult {
   /** The single income it lines up with, when there is exactly one. */
   movement: Movement | null;
   duplicate: boolean;
+}
+
+/** Whether a receipt gives an unambiguous triple match (student, income, receipt) or why it does not. */
+export type AutoPlan =
+  | { eligible: true; movementId: string; studentId: string; reason: string }
+  | { eligible: false; reason: string };
+
+/** Movements a sync must leave alone: an undone automatic confirmation or a manual decision. */
+export type AutoBlock = "desfet" | "manual";
+
+export type ReceiptOutcome = "confirmat_auto" | "desfet" | "manual" | "triple_pendent" | "revisio";
+
+export interface ReceiptView {
+  result: ReceiptResult;
+  /** Only set for receipts that line up with a single student and a single income. */
+  outcome: ReceiptOutcome | null;
+  label: string;
+  reason: string;
 }

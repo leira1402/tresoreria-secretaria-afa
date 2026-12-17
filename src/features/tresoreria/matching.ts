@@ -7,6 +7,7 @@ import {
   type Movement,
   type Proposal,
   type ResolvedMovement,
+  type SplitPart,
   type Student,
   type Totals,
 } from "./types";
@@ -237,15 +238,44 @@ export function allowedCategories(m: Movement): CategoryId[] {
     : ["quotes", "altres_ingressos", "pendent"];
 }
 
-/** Applies the treasurer's decisions on top of the proposals. Nothing unconfirmed counts as income. */
+const euros = (cents: number) => `${(cents / 100).toFixed(2).replace(".", ",")} €`;
+
+/** A joint income can only be split into two fees, for two different students, that add up to it. */
+export function validateSplit(
+  movement: Movement,
+  parts: SplitPart[],
+  byId: Map<string, Student>,
+  quotaCents: number | null,
+): string | null {
+  if (quotaCents === null) return "Indica l'import de la quota per poder repartir l'ingrés.";
+  if (movement.amountCents <= 0) return "Només es pot repartir un ingrés.";
+  if (parts.length !== 2) return "El repartiment ha de tenir exactament dues quotes.";
+  if (parts.some((p) => p.amountCents !== quotaCents)) {
+    return `Cada part ha de ser una quota de ${euros(quotaCents)}.`;
+  }
+  const sum = parts.reduce((a, p) => a + p.amountCents, 0);
+  if (sum !== movement.amountCents) {
+    return `Les dues quotes sumen ${euros(sum)} i l'ingrés és de ${euros(movement.amountCents)}.`;
+  }
+  const ids = parts.map((p) => p.studentId);
+  if (ids.some((id) => id === null || !byId.has(id))) return "Tria un alumne per a cada quota.";
+  if (ids[0] === ids[1]) return "Han de ser dos alumnes diferents.";
+  return null;
+}
+
+/**
+ * Applies the decisions on top of the proposals. Nothing unconfirmed counts as income.
+ * A split movement stays one movement: its parts are only listed as assignments.
+ */
 export function resolveAll(
   movements: Movement[],
   students: Student[],
   proposals: Map<string, Proposal>,
   decisions: Record<string, Decision>,
+  quotaCents: number | null = null,
 ): ResolvedMovement[] {
   const byId = new Map(students.map((s) => [s.id, s]));
-  return movements.map((movement) => {
+  const first = movements.map((movement): ResolvedMovement => {
     const proposal = proposals.get(movement.id) ?? {
       category: "pendent" as const,
       match: null,
@@ -259,17 +289,31 @@ export function resolveAll(
     const allowed = allowedCategories(movement);
     const wanted = decision?.category ?? proposal.category;
     const category = allowed.includes(wanted) ? wanted : "pendent";
+    const split = category === "quotes" && decision?.split ? decision.split : null;
+    const splitError = split ? validateSplit(movement, split, byId, quotaCents) : null;
+    const assignments = split
+      ? split.flatMap((p) => {
+          const s = p.studentId ? byId.get(p.studentId) : undefined;
+          return s ? [{ student: s, amountCents: p.amountCents }] : [];
+        })
+      : [];
     const wantedStudent = decision ? decision.studentId : proposal.studentId;
-    const student = category === "quotes" && wantedStudent ? (byId.get(wantedStudent) ?? null) : null;
-    const canConfirm = category !== "pendent" && (category !== "quotes" || student !== null);
+    const student =
+      !split && category === "quotes" && wantedStudent ? (byId.get(wantedStudent) ?? null) : null;
+    const canConfirm =
+      category !== "pendent" &&
+      (category !== "quotes" || (split ? splitError === null : student !== null));
     const confirmed = Boolean(decision?.confirmed) && canConfirm;
     const automatic = !decision && !proposal.needsConfirmation;
+    const auto = confirmed && decision?.auto ? decision.auto : null;
 
     let effectiveCategory: CategoryId = "pendent";
     let status: string;
     if (confirmed) {
       effectiveCategory = category;
-      status = proposal.duplicate ? "Confirmat (revisat com a possible duplicat)" : "Confirmat";
+      if (split) status = "Confirmat (ingrés conjunt repartit en 2 quotes)";
+      else if (auto) status = `Confirmat automàticament (justificant ${auto.receiptId})`;
+      else status = proposal.duplicate ? "Confirmat (revisat com a possible duplicat)" : "Confirmat";
     } else if (automatic) {
       effectiveCategory = category;
       status = "Classificat automàticament";
@@ -293,6 +337,56 @@ export function resolveAll(
       canConfirm,
       effectiveCategory,
       status,
+      split,
+      splitError,
+      assignments,
+      auto,
+      blockReason: null,
+    };
+  });
+
+  // No student may hold a fee in a joint income and another confirmed fee at the same time.
+  const feeStudents = (r: ResolvedMovement) =>
+    r.split ? r.assignments.map((a) => a.student.id) : r.studentId ? [r.studentId] : [];
+  const owners = new Map<string, Set<string>>();
+  for (const r of first) {
+    if (!r.confirmed || r.effectiveCategory !== "quotes") continue;
+    for (const sid of feeStudents(r)) {
+      const set = owners.get(sid) ?? new Set<string>();
+      set.add(r.movement.id);
+      owners.set(sid, set);
+    }
+  }
+  const takenElsewhere = (sid: string, selfId: string) =>
+    [...(owners.get(sid) ?? [])].some((id) => id !== selfId);
+
+  const second = first.map((r): ResolvedMovement => {
+    if (!r.split) return r;
+    const clash = r.assignments.find((a) => takenElsewhere(a.student.id, r.movement.id));
+    if (!clash) return r;
+    const reason = `${clash.student.name} ja té una quota confirmada en un altre moviment.`;
+    return {
+      ...r,
+      canConfirm: false,
+      confirmed: false,
+      effectiveCategory: "pendent",
+      splitError: r.splitError ?? reason,
+      status: r.confirmed ? `Per revisar: ${reason}` : r.status,
+    };
+  });
+
+  const inSplit = new Map<string, string>();
+  for (const r of second) {
+    if (r.split && r.confirmed) for (const a of r.assignments) inSplit.set(a.student.id, r.movement.id);
+  }
+  return second.map((r): ResolvedMovement => {
+    if (r.split || r.confirmed || r.category !== "quotes" || !r.student) return r;
+    const other = inSplit.get(r.student.id);
+    if (other === undefined || other === r.movement.id) return r;
+    return {
+      ...r,
+      canConfirm: false,
+      blockReason: `${r.student.name} ja té una quota assignada en un ingrés conjunt confirmat.`,
     };
   });
 }

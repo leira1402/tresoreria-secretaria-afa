@@ -10,8 +10,16 @@ import {
   parseStudents,
 } from "@/features/tresoreria/excel";
 import { computeTotals, proposeAll, resolveAll } from "@/features/tresoreria/matching";
-import { buildSampleReceipts, mergeReceipts, reconcileReceipts } from "@/features/tresoreria/receipts";
-import type { Decision, Movement, Student } from "@/features/tresoreria/types";
+import {
+  applyAutoConfirmations,
+  buildSampleReceipts,
+  describeReceipts,
+  keepValidAuto,
+  mergeReceipts,
+  planAutoConfirmations,
+  reconcileReceipts,
+} from "@/features/tresoreria/receipts";
+import type { AutoBlock, Decision, Movement, Receipt, Student } from "@/features/tresoreria/types";
 
 async function loadSample(): Promise<{ movements: Movement[]; students: Student[] }> {
   const movements = await parseMovements(await buildSampleMovements(), "moviments.xlsx", "a");
@@ -204,6 +212,243 @@ describe("Tresoreria AFA", () => {
         movements,
       );
       expect(totalsAfter).toEqual(totalsBefore);
+    });
+  });
+
+  describe("fase 2: confirmació automàtica i ingrés conjunt", () => {
+    const sync = async (decisions: Record<string, Decision> = {}, blocked: Record<string, AutoBlock> = {}) => {
+      const { movements, students } = await loadSample();
+      const proposals = proposeAll(movements, students, QUOTA);
+      const results = reconcileReceipts(buildSampleReceipts(), students, movements);
+      const plans = planAutoConfirmations(results, students, proposals, QUOTA);
+      const auto = applyAutoConfirmations(keepValidAuto(decisions, plans), plans, blocked);
+      return { movements, students, proposals, results, plans, auto };
+    };
+    const balance = (movements: Movement[]) => movements.reduce((a, m) => a + m.amountCents, 0);
+
+    it("confirms automatically only the unambiguous triple matches, and shows why", async () => {
+      const { movements, students, proposals, auto } = await sync();
+      const resolved = resolveAll(movements, students, proposals, auto.decisions, QUOTA);
+      const autos = resolved.filter((r) => r.auto);
+      expect(autos.map((r) => r.student?.name).sort()).toEqual([
+        "Martina Soler Vidal",
+        "Ona Riera Font",
+        "Pol Ferrer Roca",
+      ]);
+      expect(autos.every((r) => r.confirmed && r.effectiveCategory === "quotes")).toBe(true);
+      expect(autos[0]?.status).toContain("Confirmat automàticament");
+      expect(autos[0]?.auto?.reason).toContain("Triple coincidència");
+      const totals = computeTotals(resolved, movements);
+      expect(totals.balanced).toBe(true);
+      expect(totals.importedCount).toBe(15);
+      expect(totals.incomeCents - totals.expenseCents).toBe(106595);
+    });
+
+    it("leaves ambiguous, duplicated, joint and unmatched cases for review", async () => {
+      const { movements, students, proposals, auto } = await sync();
+      const resolved = resolveAll(movements, students, proposals, auto.decisions, QUOTA);
+      for (const text of ["família Soler", "Biel Costa Pons", "germans Nil i Mar", "Laia Vila", "Bizum"]) {
+        const rows = resolved.filter((r) => r.movement.concept.includes(text));
+        expect(rows.length).toBeGreaterThan(0);
+        expect(rows.every((r) => !r.confirmed && r.effectiveCategory === "pendent")).toBe(true);
+      }
+    });
+
+    it("never revalidates an undone confirmation and never overwrites a manual decision", async () => {
+      const first = await sync();
+      const ona = find(first.movements, "Ona Riera Font");
+      const pol = find(first.movements, "Pol Ferrer Roca");
+      expect(first.auto.decisions[ona.id]?.auto?.receiptId).toBe("JUS-003");
+
+      const manual: Decision = { category: "altres_ingressos", studentId: null, confirmed: true };
+      const again = await sync({ [pol.id]: manual }, { [ona.id]: "desfet", [pol.id]: "manual" });
+      expect(again.auto.decisions[ona.id]).toBeUndefined();
+      expect(again.auto.decisions[pol.id]).toEqual(manual);
+      expect(again.auto.applied).toBe(1);
+      expect(again.auto.respected).toBe(2);
+      const views = describeReceipts(again.results, again.plans, again.auto.decisions, {
+        [ona.id]: "desfet",
+        [pol.id]: "manual",
+      });
+      expect(views.find((v) => v.result.receipt.id === "JUS-003")?.outcome).toBe("desfet");
+      expect(views.find((v) => v.result.receipt.id === "JUS-002")?.outcome).toBe("manual");
+      expect(views.find((v) => v.result.receipt.id === "JUS-001")?.outcome).toBe("confirmat_auto");
+    });
+
+    it("repeating the sync changes nothing", async () => {
+      const first = await sync();
+      const second = await sync(first.auto.decisions);
+      expect(second.auto.applied).toBe(0);
+      expect(second.auto.decisions).toEqual(first.auto.decisions);
+    });
+
+    describe("with invented one-off data", () => {
+      const students: Student[] = [
+        { id: "a", name: "Elna Roig Pla", course: "2n A" },
+        { id: "b", name: "Bru Camps Dalmau", course: "4t A" },
+      ];
+      const movement = (concept: string, amountCents = QUOTA, date = "2026-10-05"): Movement => ({
+        id: `m-${concept}`,
+        fileName: "x.xlsx",
+        row: 2,
+        date,
+        concept,
+        amountCents,
+        payer: null,
+      });
+      const receipt = (over: Partial<Receipt> = {}): Receipt => ({
+        id: "J1",
+        fullName: "Elna Roig Pla",
+        course: "2n A",
+        amountCents: QUOTA,
+        date: "2026-10-05",
+        reference: null,
+        ...over,
+      });
+      const plan = (movements: Movement[], receipts: Receipt[], list = students) =>
+        planAutoConfirmations(
+          reconcileReceipts(receipts, list, movements),
+          list,
+          proposeAll(movements, list, QUOTA),
+          QUOTA,
+        );
+
+      it("requires explicit references to match, and ignores generic ones", () => {
+        const withRef = [movement("Quota AFA Elna Roig Pla 2n A REF-0042")];
+        expect(plan(withRef, [receipt({ reference: "REF-0042" })]).get("J1")?.eligible).toBe(true);
+        expect(plan(withRef, [receipt({ reference: "REF-0099" })]).get("J1")?.eligible).toBe(false);
+        expect(plan(withRef, [receipt({ reference: "Quota AFA 2026-27" })]).get("J1")?.eligible).toBe(true);
+        expect(plan(withRef, [receipt()]).get("J1")?.eligible).toBe(true);
+      });
+
+      it("never uses the amount alone or a generic reference to pick an income", () => {
+        const plans = plan([movement("Transferència rebuda Quota AFA 2026-27")], [receipt({ reference: "Quota AFA 2026-27" })]);
+        expect(plans.size).toBe(0);
+      });
+
+      it("sends homonyms, far dates and partial concepts to review", () => {
+        const twins = [...students, { id: "c", name: "Elna Roig Pla", course: "5è B" }];
+        const m = [movement("Quota AFA Elna Roig Pla 2n A")];
+        expect(plan(m, [receipt()], twins).get("J1")?.eligible ?? false).toBe(false);
+        expect(plan(m, [receipt({ date: "2026-10-20" })]).get("J1")?.eligible ?? false).toBe(false);
+        expect(plan([movement("Quota AFA Elna Roig 2n A")], [receipt()]).get("J1")?.eligible ?? false).toBe(false);
+      });
+    });
+
+    describe("ingrés conjunt de 70 €", () => {
+      const setup = async () => {
+        const { movements, students } = await loadSample();
+        const proposals = proposeAll(movements, students, QUOTA);
+        const joint = find(movements, "germans Nil i Mar");
+        const id = (name: string) => {
+          const s = students.find((x) => x.name === name);
+          if (!s) throw new Error(name);
+          return s.id;
+        };
+        const split = (a: string | null, b: string | null, cents = QUOTA): Decision => ({
+          category: "quotes",
+          studentId: null,
+          confirmed: true,
+          split: [
+            { studentId: a, amountCents: cents },
+            { studentId: b, amountCents: cents },
+          ],
+        });
+        const resolve = (decisions: Record<string, Decision>) =>
+          resolveAll(movements, students, proposals, decisions, QUOTA);
+        return { movements, joint, id, split, resolve };
+      };
+
+      it("assigns two 35 € fees to two students and stays a single 70 € movement", async () => {
+        const { movements, joint, id, split, resolve } = await setup();
+        const resolved = resolve({ [joint.id]: split(id("Nil Bosch Sala"), id("Mar Bosch Sala")) });
+        const row = resolved.find((r) => r.movement.id === joint.id);
+        expect(row?.confirmed).toBe(true);
+        expect(row?.assignments.map((a) => [a.student.name, a.amountCents])).toEqual([
+          ["Nil Bosch Sala", 3500],
+          ["Mar Bosch Sala", 3500],
+        ]);
+        const totals = computeTotals(resolved, movements);
+        const quotes = totals.byCategory.find((c) => c.category === "quotes");
+        expect(quotes).toMatchObject({ count: 1, incomeCents: 7000 });
+        expect(totals.count).toBe(15);
+        expect(totals.balanced).toBe(true);
+        expect(totals.incomeCents - totals.expenseCents).toBe(balance(movements));
+      });
+
+      it("rejects the same student twice, a missing student and parts that do not add up", async () => {
+        const { joint, id, split, resolve } = await setup();
+        const nil = id("Nil Bosch Sala");
+        for (const decision of [split(nil, nil), split(nil, null), split(nil, id("Mar Bosch Sala"), 4000)]) {
+          const row = resolve({ [joint.id]: decision }).find((r) => r.movement.id === joint.id);
+          expect(row?.confirmed).toBe(false);
+          expect(row?.effectiveCategory).toBe("pendent");
+          expect(row?.splitError).toBeTruthy();
+        }
+      });
+
+      it("prevents assigning a student who already has a confirmed fee, in both directions", async () => {
+        const { movements, joint, id, split, resolve } = await setup();
+        const martina = find(movements, "Martina Soler Vidal");
+        const taken = resolve({
+          [martina.id]: { category: "quotes", studentId: id("Martina Soler Vidal"), confirmed: true },
+          [joint.id]: split(id("Martina Soler Vidal"), id("Mar Bosch Sala")),
+        });
+        expect(taken.find((r) => r.movement.id === joint.id)?.confirmed).toBe(false);
+        expect(taken.find((r) => r.movement.id === martina.id)?.confirmed).toBe(true);
+
+        const later = resolve({
+          [joint.id]: split(id("Martina Soler Vidal"), id("Mar Bosch Sala")),
+          [martina.id]: { category: "quotes", studentId: id("Martina Soler Vidal"), confirmed: false },
+        });
+        const single = later.find((r) => r.movement.id === martina.id);
+        expect(single?.canConfirm).toBe(false);
+        expect(single?.blockReason).toContain("ingrés conjunt");
+      });
+
+      it("exports one 70 € row, the two assignments apart and the receipts on their own sheets", async () => {
+        const { movements, students, proposals, results, plans, auto } = await sync();
+        const joint = find(movements, "germans Nil i Mar");
+        const sid = (name: string) => students.find((s) => s.name === name)?.id ?? null;
+        const decisions: Record<string, Decision> = {
+          ...auto.decisions,
+          [joint.id]: {
+            category: "quotes",
+            studentId: null,
+            confirmed: true,
+            split: [
+              { studentId: sid("Nil Bosch Sala"), amountCents: QUOTA },
+              { studentId: sid("Mar Bosch Sala"), amountCents: QUOTA },
+            ],
+          },
+        };
+        const resolved = resolveAll(movements, students, proposals, decisions, QUOTA);
+        const totals = computeTotals(resolved, movements);
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.load(
+          await buildExport(resolved, totals, {
+            receipts: describeReceipts(results, plans, decisions, {}),
+            undoneIds: [],
+          }),
+        );
+        const ws = wb.getWorksheet("Moviments");
+        expect(ws?.rowCount).toBe(15 + 2);
+        const last = ws?.getRow(16);
+        expect(last?.getCell(5).value).toBe("Nil Bosch Sala + Mar Bosch Sala");
+        expect(last?.getCell(7).value).toBe(70);
+        const total = ws?.getRow(17);
+        expect(Math.round((Number(total?.getCell(7).value) - Number(total?.getCell(8).value)) * 100)).toBe(106595);
+        const js = wb.getWorksheet("Assignacions conjuntes");
+        expect([js?.getRow(2).getCell(4).value, js?.getRow(3).getCell(4).value]).toEqual([
+          "Nil Bosch Sala",
+          "Mar Bosch Sala",
+        ]);
+        expect(js?.getRow(2).getCell(6).value).toBe(35);
+        expect(wb.getWorksheet("Traçabilitat")?.rowCount).toBe(16);
+        expect(wb.getWorksheet("Justificants sense ingrés")?.getRow(2).getCell(1).value).toBe("JUS-004");
+        expect(wb.getWorksheet("Justificants sense identificar")?.getRow(2).getCell(1).value).toBe("JUS-005");
+        expect(wb.getWorksheet("Justificants")?.rowCount).toBe(10);
+      });
     });
   });
 });
