@@ -19,6 +19,7 @@ import {
   parseAmountText,
   proposeAll,
   resolveAll,
+  reviewSummary,
 } from "./matching";
 import { ReceiptsSection } from "./ReceiptsSection";
 import {
@@ -290,13 +291,36 @@ export function TresoreriaApp({
     if (filter === "duplicats") return r.proposal.duplicate;
     return true;
   });
-  const pendingCount = resolved.filter((r) => r.effectiveCategory === "pendent").length;
+  const summary = reviewSummary(resolved);
+  const pendingCount = summary.toReviewCount;
+  const bothImported = movementFiles.length > 0 && studentsFile !== null;
   const hasData = movements.length > 0 || students.length > 0 || receipts.length > 0 || mails.length > 0;
 
   return (
     <div className="min-h-screen bg-background">
       <header className="border-b border-border bg-card">
-        <div className="mx-auto flex max-w-6xl flex-col gap-4 px-5 py-8 sm:flex-row sm:items-end sm:justify-between">
+        <div className="relative mx-auto flex max-w-6xl flex-col gap-4 px-5 py-8 sm:flex-row sm:items-end sm:justify-between">
+          {bothImported ? (
+            // Sits in the header's own top padding, so nothing below it moves or gets covered.
+            <dl
+              aria-label="Resum de tresoreria"
+              data-testid="top-summary"
+              className="absolute inset-x-5 top-2 flex justify-between gap-4 text-xs whitespace-nowrap text-muted-foreground sm:justify-end sm:gap-6"
+            >
+              <div className="flex items-baseline gap-1.5">
+                <dt>Quotes confirmades</dt>
+                <dd className="font-semibold text-foreground tabular-nums" data-testid="summary-fees">
+                  {formatEuro(summary.confirmedFeesCents)}
+                </dd>
+              </div>
+              <div className="flex items-baseline gap-1.5">
+                <dt>Moviments per revisar</dt>
+                <dd className="font-semibold text-foreground tabular-nums" data-testid="summary-review">
+                  {summary.toReviewCount}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
           <div className="min-w-0">
             <p className="text-xs font-semibold tracking-[0.18em] text-muted-foreground uppercase">
               Demo · dades inventades

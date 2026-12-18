@@ -9,7 +9,7 @@ import {
   parseMovements,
   parseStudents,
 } from "@/features/tresoreria/excel";
-import { computeTotals, proposeAll, resolveAll } from "@/features/tresoreria/matching";
+import { computeTotals, proposeAll, resolveAll, reviewSummary } from "@/features/tresoreria/matching";
 import {
   applyAutoConfirmations,
   buildSampleReceipts,
@@ -696,5 +696,74 @@ describe("Secretaria AFA (bústia simulada)", () => {
     expect(movements).toHaveLength(15);
     expect(movements.filter((m) => m.amountCents === 7000)).toHaveLength(1);
     expect(movements.reduce((a, m) => a + m.amountCents, 0)).toBe(106595);
+  });
+});
+
+describe("Resum de dalt: dues xifres", () => {
+  async function setup() {
+    const { movements, students } = await loadSample();
+    const proposals = proposeAll(movements, students, QUOTA);
+    const id = (name: string) => students.find((s) => s.name === name)?.id ?? null;
+    const summary = (decisions: Record<string, Decision>) => {
+      const resolved = resolveAll(movements, students, proposals, decisions, QUOTA);
+      return { ...reviewSummary(resolved), totals: computeTotals(resolved, movements), resolved };
+    };
+    return { movements, id, summary };
+  }
+
+  it("adds a fee only while it is confirmed, by hand or automatically, and takes it back when undone", async () => {
+    const { movements, id, summary } = await setup();
+    const fee = find(movements, "Martina Soler Vidal");
+    const student = id("Martina Soler Vidal");
+    const before = summary({});
+    expect(before.confirmedFeesCents).toBe(0);
+
+    const manual = summary({ [fee.id]: { category: "quotes", studentId: student, confirmed: true } });
+    expect(manual.confirmedFeesCents).toBe(3500);
+    expect(manual.toReviewCount).toBe(before.toReviewCount - 1);
+
+    const auto = summary({
+      [fee.id]: { category: "quotes", studentId: student, confirmed: true, auto: { receiptId: "J-1", reason: "" } },
+    });
+    expect(auto.confirmedFeesCents).toBe(3500);
+
+    // A chosen but unconfirmed fee is still pending, exactly as after «Desfés».
+    const pending = summary({ [fee.id]: { category: "quotes", studentId: student, confirmed: false } });
+    expect(pending.confirmedFeesCents).toBe(0);
+    expect(pending.toReviewCount).toBe(before.toReviewCount);
+  });
+
+  it("counts a 70 € income assigned to two 35 € fees as 70 €, not 140 €", async () => {
+    const { movements, id, summary } = await setup();
+    const joint = find(movements, "germans Nil i Mar");
+    const s = summary({
+      [joint.id]: {
+        category: "quotes",
+        studentId: null,
+        confirmed: true,
+        split: [
+          { studentId: id("Nil Bosch Sala"), amountCents: QUOTA },
+          { studentId: id("Mar Bosch Sala"), amountCents: QUOTA },
+        ],
+      },
+    });
+    expect(s.confirmedFeesCents).toBe(7000);
+  });
+
+  it("leaves other confirmed incomes out and counts every pending row once", async () => {
+    const { movements, summary } = await setup();
+    const before = summary({});
+    // Rows with a duplicate warning are pending like any other: one row, one count.
+    expect(before.resolved.some((r) => r.proposal.duplicate && r.effectiveCategory === "pendent")).toBe(true);
+    expect(before.toReviewCount).toBe(before.resolved.filter((r) => r.effectiveCategory === "pendent").length);
+    expect(before.toReviewCount).toBe(before.totals.byCategory.find((c) => c.category === "pendent")?.count);
+
+    const other = before.resolved.find((r) => r.movement.amountCents > 0 && r.proposal.match === null);
+    if (!other) throw new Error("no other income in the sample");
+    const s = summary({ [other.movement.id]: { category: "altres_ingressos", studentId: null, confirmed: true } });
+    expect(s.confirmedFeesCents).toBe(0);
+    expect(s.toReviewCount).toBe(before.toReviewCount - 1);
+    expect(s.totals.balanced).toBe(true);
+    expect(movements).toHaveLength(s.totals.importedCount);
   });
 });

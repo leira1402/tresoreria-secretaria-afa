@@ -453,3 +453,20 @@ export function formatDate(iso: string): string {
   const [y, m, d] = iso.split("-");
   return `${d ?? ""}/${m ?? ""}/${y ?? ""}`;
 }
+
+/**
+ * The two figures of the top summary, read from states that already exist. A joint income counts
+ * once, as the movement it is, and a movement counts once however many warnings it carries.
+ */
+export function reviewSummary(resolved: ResolvedMovement[]): {
+  confirmedFeesCents: number;
+  toReviewCount: number;
+} {
+  let confirmedFeesCents = 0;
+  let toReviewCount = 0;
+  for (const r of resolved) {
+    if (r.effectiveCategory === "pendent") toReviewCount += 1;
+    else if (r.confirmed && r.effectiveCategory === "quotes") confirmedFeesCents += r.movement.amountCents;
+  }
+  return { confirmedFeesCents, toReviewCount };
+}
