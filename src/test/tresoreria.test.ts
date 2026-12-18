@@ -17,6 +17,7 @@ import {
   keepValidAuto,
   linkableReceipts,
   manualLinks,
+  shareableReceipts,
   matchesReceiptFilter,
   mergeReceipts,
   planAutoConfirmations,
@@ -461,7 +462,7 @@ describe("Tresoreria AFA", () => {
         expect(wb.getWorksheet("Traçabilitat")?.rowCount).toBe(16);
         expect(wb.getWorksheet("Justificants sense ingrés")?.getRow(2).getCell(1).value).toBe("JUS-004");
         expect(wb.getWorksheet("Justificants sense identificar")?.getRow(2).getCell(1).value).toBe("JUS-005");
-        expect(wb.getWorksheet("Justificants")?.rowCount).toBe(10);
+        expect(wb.getWorksheet("Justificants")?.rowCount).toBe(11);
       });
 
       describe("justificants vinculats a mà", () => {
@@ -505,7 +506,7 @@ describe("Tresoreria AFA", () => {
           expect(count("conciliat_manual")).toBe(1);
           expect(count("per_revisar")).toBe(countBefore("per_revisar") - 1);
           expect(count("confirmat_auto")).toBe(countBefore("confirmat_auto"));
-          expect(count("tots")).toBe(11);
+          expect(count("tots")).toBe(12);
           // Unrelated confirmations and the single 70 € movement stay as they were.
           expect(label("JUS-001")).toBe("Confirmat automàticament");
           const totals = computeTotals(resolved, movements);
@@ -852,5 +853,161 @@ describe("Excel: Famílies sòcies", () => {
       category: "quotes", studentId: id("Biel Costa Pons"), confirmed: false,
     };
     expect((await workbook(duplicated)).rows).toEqual([]);
+  });
+});
+
+describe("Justificant compartit d'un ingrés conjunt", () => {
+  async function setup(extra: Movement[] = []) {
+    const sample = await loadSample();
+    const movements = [...sample.movements, ...extra];
+    const { students } = sample;
+    const proposals = proposeAll(movements, students, QUOTA);
+    const results = reconcileReceipts(buildSampleReceipts(), students, movements);
+    const plans = planAutoConfirmations(results, students, proposals, QUOTA);
+    const auto = applyAutoConfirmations({}, plans, {});
+    const joint = find(movements, "germans Nil i Mar");
+    const sid = (name: string) => {
+      const s = students.find((x) => x.name === name);
+      if (!s) throw new Error(`missing ${name}`);
+      return s.id;
+    };
+    const split = (a: string | null, b: string | null, second = "Mar Bosch Sala"): Decision => ({
+      category: "quotes",
+      studentId: null,
+      confirmed: true,
+      split: [
+        { studentId: sid("Nil Bosch Sala"), amountCents: QUOTA, receiptId: a },
+        { studentId: sid(second), amountCents: QUOTA, receiptId: b },
+      ],
+    });
+    const view = (decisions: Record<string, Decision>) => {
+      const resolved = resolveAll(movements, students, proposals, decisions, QUOTA);
+      const views = describeReceipts(results, plans, decisions, {}, manualLinks(results, resolved));
+      const of = (id: string) => views.filter((v) => v.result.receipt.id === id);
+      const fees = computeTotals(resolved, movements).byCategory.find((c) => c.category === "quotes");
+      return { resolved, views, of, label: (id: string) => of(id)[0]?.label, feesCents: fees?.incomeCents ?? 0 };
+    };
+    async function workbook(decisions: Record<string, Decision>) {
+      const { resolved, views } = view(decisions);
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(
+        await buildExport(resolved, computeTotals(resolved, movements), { receipts: views, undoneIds: [] }),
+      );
+      const rows = (name: string) => {
+        const out: unknown[][] = [];
+        wb.getWorksheet(name)?.eachRow((row, n) => {
+          if (n > 1) out.push((row.values as unknown[]).slice(1));
+        });
+        return out;
+      };
+      return { rows };
+    }
+    return { movements, results, auto, joint, sid, split, view, workbook };
+  }
+
+  it("leaves the single 70 € receipt for review until the treasurer links it, and only offers it for its own income", async () => {
+    const { results, auto, joint, sid, split, view } = await setup();
+    const before = view(auto.decisions);
+    expect(before.label("JUS-012")).toBe("Per revisar");
+    expect(before.feesCents).toBe(10500);
+
+    const editing = view({ ...auto.decisions, [joint.id]: { ...split(null, null), confirmed: false } });
+    expect(shareableReceipts(results, editing.resolved, joint.id).map((r) => r.receipt.id)).toEqual(["JUS-012"]);
+    // It is not an individual receipt of either sibling, and a 35 € receipt is never a shared one.
+    for (const name of ["Nil Bosch Sala", "Mar Bosch Sala"]) {
+      const part = { studentId: sid(name), amountCents: QUOTA };
+      expect(linkableReceipts(results, editing.resolved, joint.id, part).map((r) => r.receipt.id)).not.toContain("JUS-012");
+    }
+    const individual = view({ ...auto.decisions, [joint.id]: split("JUS-010", "JUS-010") });
+    expect(splitLinkError(results, individual.resolved, joint.id, split("JUS-010", "JUS-010").split ?? [])).toContain("individual");
+    expect(individual.label("JUS-010")).toBe("Per revisar");
+    // Linked to one fee only, the shared receipt reconciles nothing.
+    const half = view({ ...auto.decisions, [joint.id]: split("JUS-012", null) });
+    expect(splitLinkError(results, half.resolved, joint.id, split("JUS-012", null).split ?? [])).not.toBeNull();
+    expect(half.label("JUS-012")).toBe("Per revisar");
+  });
+
+  it("links one shared receipt to both fees without counting the income or the receipt twice", async () => {
+    const { movements, auto, joint, split, view } = await setup();
+    const { resolved, views, of, label, feesCents } = view({ ...auto.decisions, [joint.id]: split("JUS-012", "JUS-012") });
+    expect(of("JUS-012")).toHaveLength(1);
+    expect(label("JUS-012")).toBe("Justificant compartit · conciliat manualment");
+    const link = of("JUS-012")[0]?.linked;
+    expect(link?.shared).toBe(true);
+    expect(link?.fees.map((f) => [f.student.name, f.amountCents])).toEqual([
+      ["Nil Bosch Sala", 3500],
+      ["Mar Bosch Sala", 3500],
+    ]);
+    expect(views.filter((v) => matchesReceiptFilter(v, "conciliat_manual"))).toHaveLength(1);
+    // The siblings' individual receipts were not linked and stay as they were.
+    expect(label("JUS-010")).toBe("Per revisar");
+    expect(label("JUS-011")).toBe("Per revisar");
+    expect(feesCents).toBe(17500);
+    expect(reviewSummary(resolved).confirmedFeesCents).toBe(17500);
+    const totals = computeTotals(resolved, movements);
+    expect(totals.incomeCents - totals.expenseCents).toBe(106595);
+    expect(movements.filter((m) => m.amountCents === 7000)).toHaveLength(1);
+  });
+
+  it("refuses a shared receipt for other students or one already reconciled with another income", async () => {
+    const copy = (await loadSample()).movements.find((m) => m.amountCents === 7000);
+    if (!copy) throw new Error("missing joint income");
+    const second: Movement = { ...copy, id: "extra-joint", date: "2026-11-13", row: 99 };
+    const { results, auto, joint, split, view } = await setup([second]);
+
+    const other = split("JUS-012", "JUS-012", "Ona Riera Font");
+    const wrong = view({ [joint.id]: other });
+    expect(splitLinkError(results, wrong.resolved, joint.id, other.split ?? [])).toContain("no anomena Ona Riera Font");
+    expect(wrong.label("JUS-012")).toBe("Per revisar");
+
+    const taken = view({ ...auto.decisions, [joint.id]: split("JUS-012", "JUS-012") });
+    expect(shareableReceipts(results, taken.resolved, second.id)).toEqual([]);
+    expect(splitLinkError(results, taken.resolved, second.id, split("JUS-012", "JUS-012").split ?? [])).toContain(
+      "ja està conciliat amb un altre ingrés",
+    );
+  });
+
+  it("exports one movement of 70 €, one receipt entry and two 35 € fees, marked as shared", async () => {
+    const { auto, joint, split, workbook } = await setup();
+    const { rows } = await workbook({ ...auto.decisions, [joint.id]: split("JUS-012", "JUS-012") });
+    const seventy = rows("Moviments").filter((r) => r[6] === 70);
+    expect(seventy).toHaveLength(1);
+    expect(seventy[0]?.[4]).toBe("Nil Bosch Sala + Mar Bosch Sala");
+    const receipt = rows("Justificants").filter((r) => r[0] === "JUS-012");
+    expect(receipt).toHaveLength(1);
+    expect(receipt[0]?.[3]).toBe(70);
+    expect(receipt[0]?.[6]).toBe("Justificant compartit · conciliat manualment");
+    const fees = rows("Assignacions conjuntes").filter((r) => typeof r[5] === "number");
+    expect(fees.map((r) => [r[2], r[3], r[5], r[6]])).toEqual([
+      [70, "Nil Bosch Sala", 35, "JUS-012 · Justificant compartit"],
+      [70, "Mar Bosch Sala", 35, "JUS-012 · Justificant compartit"],
+    ]);
+    const trace = rows("Traçabilitat").filter((r) => String(r[4] ?? "").includes("JUS-012"));
+    expect(trace).toHaveLength(1);
+    expect(trace[0]?.[4]).toBe("JUS-012 (justificant compartit)");
+    expect(String(trace[0]?.[5])).toContain("un únic justificant de 70,00 €");
+    expect(rows("Famílies sòcies").filter((r) => String(r[0]).includes("Bosch Sala"))).toEqual([
+      ["Nil Bosch Sala", "4t B", 35],
+      ["Mar Bosch Sala", "P3", 35],
+    ]);
+  });
+
+  it("undoes both links at once and touches no other fee or receipt", async () => {
+    const { auto, joint, split, view, workbook } = await setup();
+    const confirmed = { ...auto.decisions, [joint.id]: split("JUS-012", "JUS-012") };
+    const labelsBefore = view(auto.decisions).views.map((v) => v.label);
+    const undone = { ...confirmed };
+    delete undone[joint.id];
+    const after = view(undone);
+    expect(after.label("JUS-012")).toBe("Per revisar");
+    expect(after.views.map((v) => v.label)).toEqual(labelsBefore);
+    expect(after.feesCents).toBe(10500);
+    const { rows } = await workbook(undone);
+    expect(rows("Famílies sòcies")).toEqual([
+      ["Martina Soler Vidal", "3r A", 35],
+      ["Pol Ferrer Roca", "1r B", 35],
+      ["Ona Riera Font", "P5", 35],
+    ]);
+    expect(rows("Assignacions conjuntes").filter((r) => typeof r[5] === "number")).toEqual([]);
   });
 });

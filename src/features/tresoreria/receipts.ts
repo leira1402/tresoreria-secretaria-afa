@@ -7,6 +7,7 @@ import {
   RECEIPT_STATUS_LABELS,
   type AutoBlock,
   type AutoPlan,
+  type Assignment,
   type Decision,
   type ManualLink,
   type Movement,
@@ -28,6 +29,7 @@ export function buildSampleReceipts(): Receipt[] {
     amountCents: Math.round(r.amount * 100),
     date: r.date,
     reference: r.reference ?? null,
+    ...(r.covers ? { covers: r.covers.map((p) => ({ ...p })) } : {}),
   }));
 }
 
@@ -93,6 +95,17 @@ export function reconcileReceipts(
     const dupNote = duplicate ? " A més, hi ha un altre justificant igual." : "";
     const name = normalize(receipt.fullName);
     const course = normalize(receipt.course);
+
+    // One receipt for several students is never matched to anyone or anything on its own.
+    if (receipt.covers && receipt.covers.length > 1) {
+      return {
+        ...base,
+        status: "per_revisar",
+        reason: `Justificant únic de ${euros(receipt.amountCents)} per a ${receipt.covers.length} alumnes (${receipt.covers
+          .map((p) => `${p.fullName}, ${p.course}`)
+          .join("; ")}). No es concilia sol: només la tresorera el pot vincular, com a «Justificant compartit», en repartir a mà l'ingrés conjunt que hi correspon.${dupNote}`,
+      };
+    }
 
     if (profiles.length === 0) {
       return {
@@ -376,6 +389,76 @@ export function linkableReceipts(
   );
 }
 
+/** The receipt every fee of the split points at, when the treasurer chose one shared receipt. */
+export function sharedReceiptId(split: SplitPart[]): string | null {
+  const id = split[0]?.receiptId;
+  if (!id || split.length < 2) return null;
+  return split.every((p) => p.receiptId === id) ? id : null;
+}
+
+/**
+ * Why a receipt cannot vouch, alone, for every fee of a joint income; null when it can.
+ * The amount is never enough: the receipt must state the very students of the split (full name
+ * and course), the bank concept must name them too, and total and date must agree with the income.
+ */
+export function sharedReceiptProblem(result: ReceiptResult, joint: ResolvedMovement): string | null {
+  const { receipt } = result;
+  const people = receipt.covers ?? [];
+  const parts = joint.split ?? [];
+  if (people.length < 2) {
+    return `El justificant ${receipt.id} és individual: no pot acreditar les dues quotes com a justificant compartit.`;
+  }
+  if (parts.length !== people.length || joint.assignments.length !== parts.length) {
+    return "Tria un alumne per a cada quota abans de vincular un justificant compartit.";
+  }
+  const total = parts.reduce((a, p) => a + p.amountCents, 0);
+  if (receipt.amountCents !== joint.movement.amountCents || receipt.amountCents !== total) {
+    return `L'import del justificant ${receipt.id} (${euros(receipt.amountCents)}) no és el total de l'ingrés repartit (${euros(joint.movement.amountCents)}).`;
+  }
+  const stated = new Set<number>();
+  for (const a of joint.assignments) {
+    const matchesCourse = courseMatcher(a.student.course);
+    const at = people.findIndex(
+      (p, i) =>
+        !stated.has(i) &&
+        normalize(p.fullName) === normalize(a.student.name) &&
+        matchesCourse(normalize(p.course)),
+    );
+    if (at < 0) {
+      return `El justificant ${receipt.id} no anomena ${a.student.name} (${a.student.course}) amb nom complet i curs.`;
+    }
+    stated.add(at);
+  }
+  const words = new Set(normalize(joint.movement.concept).split(" "));
+  const unnamed = joint.assignments.find((a) => !names(words, nameTokens(a.student.name)));
+  if (unnamed) {
+    return `El concepte d'aquest ingrés no anomena ${unnamed.student.name}: el justificant ${receipt.id} no correspon a aquest moviment.`;
+  }
+  if (dayDiff(receipt.date, joint.movement.date) > RECEIPT_DATE_TOLERANCE_DAYS) {
+    return `La data del justificant ${receipt.id} i la de l'ingrés disten més de ${RECEIPT_DATE_TOLERANCE_DAYS} dies.`;
+  }
+  return null;
+}
+
+/**
+ * Single receipts the treasurer may pick as «Justificant compartit» for a joint income.
+ * Nothing is linked here, and a receipt reconciled with another income is never offered.
+ */
+export function shareableReceipts(
+  results: ReceiptResult[],
+  resolved: ResolvedMovement[],
+  movementId: string,
+): ReceiptResult[] {
+  const joint = resolved.find((r) => r.movement.id === movementId);
+  if (!joint) return [];
+  return results.filter(
+    (r) =>
+      r.receipt.covers !== undefined &&
+      sharedReceiptProblem(r, joint) === null &&
+      !takenElsewhere(r.receipt.id, resolved, movementId),
+  );
+}
+
 /** Why the links of a split cannot stand, or null when they can (or there are none). */
 export function splitLinkError(
   results: ReceiptResult[],
@@ -383,6 +466,17 @@ export function splitLinkError(
   movementId: string,
   split: SplitPart[],
 ): string | null {
+  // One receipt on every fee is only valid as an explicit shared receipt for this very income.
+  const shared = sharedReceiptId(split);
+  if (shared) {
+    const result = results.find((r) => r.receipt.id === shared);
+    const joint = resolved.find((r) => r.movement.id === movementId);
+    if (!result || !joint) return `El justificant ${shared} no és a la llista de justificants.`;
+    if (takenElsewhere(shared, resolved, movementId)) {
+      return `El justificant ${shared} ja està conciliat amb un altre ingrés.`;
+    }
+    return sharedReceiptProblem(result, joint);
+  }
   const seen = new Set<string>();
   for (const part of split) {
     const id = part.receiptId;
@@ -405,11 +499,17 @@ export function manualLinks(results: ReceiptResult[], resolved: ResolvedMovement
   for (const r of resolved) {
     if (!r.confirmed || !r.split) continue;
     if (splitLinkError(results, resolved, r.movement.id, r.split) !== null) continue;
+    const fees = new Map<string, Assignment[]>();
     for (const part of r.split) {
       const student = r.assignments.find((a) => a.student.id === part.studentId)?.student;
-      if (part.receiptId && student) {
-        links.set(part.receiptId, { receiptId: part.receiptId, movement: r.movement, student });
-      }
+      if (!part.receiptId || !student) continue;
+      const list = fees.get(part.receiptId) ?? [];
+      list.push({ student, amountCents: part.amountCents });
+      fees.set(part.receiptId, list);
+    }
+    // A shared receipt is one link, with one fee per student: it is never counted twice.
+    for (const [receiptId, list] of fees) {
+      links.set(receiptId, { receiptId, movement: r.movement, fees: list, shared: list.length > 1 });
     }
   }
   return links;
@@ -433,12 +533,24 @@ export function describeReceipts(
 ): ReceiptView[] {
   return results.map((result): ReceiptView => {
     const linked = links.get(result.receipt.id);
-    if (linked) {
+    if (linked?.shared) {
+      return {
+        result,
+        outcome: "conciliat_manual",
+        label: "Justificant compartit · conciliat manualment",
+        reason: `Justificant compartit: la tresorera ha vinculat aquest únic justificant de ${euros(result.receipt.amountCents)} a les ${linked.fees.length} quotes de l'ingrés conjunt de ${euros(linked.movement.amountCents)} repartit a mà: ${linked.fees
+          .map((f) => `${f.student.name} (${f.student.course}), ${euros(f.amountCents)}`)
+          .join("; ")}. És un sol justificant i un sol ingrés: cap import es compta dues vegades.`,
+        linked,
+      };
+    }
+    const fee = linked?.fees[0];
+    if (linked && fee) {
       return {
         result,
         outcome: "conciliat_manual",
         label: "Conciliat manualment",
-        reason: `La tresorera l'ha vinculat a la quota de ${linked.student.name} (${linked.student.course}) dins l'ingrés conjunt de ${euros(linked.movement.amountCents)} repartit a mà.`,
+        reason: `La tresorera l'ha vinculat a la quota de ${fee.student.name} (${fee.student.course}) dins l'ingrés conjunt de ${euros(linked.movement.amountCents)} repartit a mà.`,
         linked,
       };
     }

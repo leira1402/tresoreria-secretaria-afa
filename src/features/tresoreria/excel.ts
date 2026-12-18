@@ -388,10 +388,19 @@ export async function buildExport(
     { width: 22 },
   ];
   // Receipts the treasurer linked by hand, by movement and student.
-  const linkedReceipt = new Map<string, string>();
+  const linkedReceipt = new Map<string, { id: string; shared: boolean; amountCents: number }>();
   for (const v of trace.receipts) {
-    if (v.linked) linkedReceipt.set(`${v.linked.movement.id}|${v.linked.student.id}`, v.linked.receiptId);
+    if (!v.linked) continue;
+    for (const fee of v.linked.fees) {
+      linkedReceipt.set(`${v.linked.movement.id}|${fee.student.id}`, {
+        id: v.linked.receiptId,
+        shared: v.linked.shared,
+        amountCents: v.result.receipt.amountCents,
+      });
+    }
   }
+  const eurosText = (cents: number) => `${(cents / 100).toFixed(2).replace(".", ",")} €`;
+  let anyShared = false;
   styleHeader(
     js.addRow([
       "Data",
@@ -406,6 +415,8 @@ export async function buildExport(
   for (const r of resolved) {
     if (!r.confirmed || !r.split) continue;
     for (const a of r.assignments) {
+      const link = linkedReceipt.get(`${r.movement.id}|${a.student.id}`);
+      if (link?.shared) anyShared = true;
       const row = js.addRow([
         isoToDate(r.movement.date),
         r.movement.concept,
@@ -413,7 +424,7 @@ export async function buildExport(
         a.student.name,
         a.student.course,
         a.amountCents / 100,
-        linkedReceipt.get(`${r.movement.id}|${a.student.id}`) ?? null,
+        link ? (link.shared ? `${link.id} · Justificant compartit` : link.id) : null,
       ]);
       row.getCell(1).numFmt = DATE_FORMAT;
       row.getCell(3).numFmt = MONEY_FORMAT;
@@ -425,6 +436,12 @@ export async function buildExport(
     null,
     "Cada ingrés conjunt és un sol moviment al full «Moviments» i als totals. Aquestes quotes ja hi són incloses: no s'han de tornar a sumar.",
   ]);
+  if (anyShared) {
+    js.addRow([
+      null,
+      "«Justificant compartit»: un únic justificant acredita les dues quotes del mateix ingrés. És un sol registre al full «Justificants», amb el seu import una sola vegada.",
+    ]);
+  }
 
   const undone = new Set(trace.undoneIds);
   const tr = wb.addWorksheet("Traçabilitat");
@@ -457,10 +474,14 @@ export async function buildExport(
     const linkedHere =
       r.confirmed && r.split
         ? r.assignments.flatMap((a) => {
-            const id = linkedReceipt.get(`${r.movement.id}|${a.student.id}`);
-            return id ? [{ id, name: a.student.name }] : [];
+            const link = linkedReceipt.get(`${r.movement.id}|${a.student.id}`);
+            return link ? [{ ...link, name: a.student.name }] : [];
           })
         : [];
+    const first = linkedHere[0];
+    // One receipt on every fee of the split: written once, as shared.
+    const sharedHere =
+      first && first.shared && linkedHere.length > 1 && linkedHere.every((l) => l.id === first.id) ? first : null;
     if (r.auto) {
       origin = "Automàtica (triple coincidència)";
       reason = r.auto.reason;
@@ -468,7 +489,9 @@ export async function buildExport(
       origin = wasUndone ? "Automàtica desfeta; després confirmada a mà" : "Manual (tresorera)";
       reason = r.split
         ? `Repartiment manual en dues quotes: ${r.assignments.map((a) => a.student.name).join(" + ")}. ${
-            linkedHere.length > 0
+            sharedHere
+              ? `Justificant compartit vinculat a mà: ${sharedHere.id}, un únic justificant de ${eurosText(sharedHere.amountCents)} que acredita les dues quotes (${linkedHere.map((l) => l.name).join(" i ")}). És un sol justificant i un sol moviment: cap import es compta dues vegades.`
+              : linkedHere.length > 0
               ? `Justificants vinculats a mà: ${linkedHere.map((l) => `${l.id} (${l.name})`).join(", ")}.`
               : "Cap justificant vinculat."
           }`
@@ -485,7 +508,12 @@ export async function buildExport(
       r.movement.concept,
       r.status,
       origin,
-      r.auto?.receiptId ?? (linkedHere.length > 0 ? linkedHere.map((l) => l.id).join(", ") : null),
+      r.auto?.receiptId ??
+        (sharedHere
+          ? `${sharedHere.id} (justificant compartit)`
+          : linkedHere.length > 0
+            ? linkedHere.map((l) => l.id).join(", ")
+            : null),
       reason,
       r.movement.fileName,
       r.movement.row,

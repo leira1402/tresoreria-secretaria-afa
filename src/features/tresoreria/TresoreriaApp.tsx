@@ -29,6 +29,8 @@ import {
   keepValidAuto,
   linkableReceipts,
   manualLinks,
+  shareableReceipts,
+  sharedReceiptId,
   mergeReceipts,
   planAutoConfirmations,
   reconcileReceipts,
@@ -705,6 +707,8 @@ function ReviewRow({
   const { movement: m, proposal: p } = r;
   const split = r.split;
   const linkError = split ? splitLinkError(receiptResults, resolved, m.id, split) : null;
+  // Set while one single receipt is linked to every fee of the split.
+  const sharedId = split ? sharedReceiptId(split) : null;
   // Only an income of exactly two fees can be split, and only by hand.
   const canSplit = quotaCents !== null && m.amountCents === quotaCents * 2;
   const sorted = [...students].sort((a, b) => a.name.localeCompare(b.name, "ca"));
@@ -805,7 +809,9 @@ function ReviewRow({
                                 studentId: e.target.value === "" ? null : e.target.value,
                                 amountCents: other.amountCents,
                               }
-                            : other,
+                            : sharedId
+                              ? { studentId: other.studentId, amountCents: other.amountCents }
+                              : other,
                         ),
                       })
                     }
@@ -815,6 +821,13 @@ function ReviewRow({
                   </select>
                   {part.studentId && receiptResults.length > 0
                     ? (() => {
+                        if (sharedId) {
+                          return (
+                            <span className="font-medium text-foreground" data-testid="shared-part-note">
+                              Acreditada pel justificant compartit {sharedId}.
+                            </span>
+                          );
+                        }
                         const options = linkableReceipts(receiptResults, resolved, m.id, part);
                         const current = part.receiptId ?? "";
                         if (options.length === 0 && current === "") {
@@ -854,6 +867,47 @@ function ReviewRow({
                     : null}
                 </label>
               ))}
+              {(() => {
+                const options = shareableReceipts(receiptResults, resolved, m.id);
+                if (options.length === 0 && !sharedId) return null;
+                return (
+                  <label className="flex flex-col gap-0.5 border-t border-dashed border-border pt-1.5 text-xs text-muted-foreground">
+                    <span>
+                      Justificant compartit · un sol justificant de{" "}
+                      <span className="tabular-nums">{formatEuro(m.amountCents)}</span> per a les dues quotes
+                    </span>
+                    <select
+                      aria-label="Justificant compartit"
+                      className={selectClass}
+                      value={sharedId ?? ""}
+                      disabled={r.confirmed}
+                      onChange={(e) =>
+                        onDecision(m.id, {
+                          category: "quotes",
+                          studentId: null,
+                          confirmed: false,
+                          split: split.map((part) =>
+                            e.target.value === ""
+                              ? { studentId: part.studentId, amountCents: part.amountCents }
+                              : { ...part, receiptId: e.target.value },
+                          ),
+                        })
+                      }
+                    >
+                      <option value="">Cap justificant compartit</option>
+                      {sharedId && !options.some((o) => o.receipt.id === sharedId) ? (
+                        <option value={sharedId}>{sharedId}</option>
+                      ) : null}
+                      {options.map((o) => (
+                        <option key={o.receipt.id} value={o.receipt.id}>
+                          {o.receipt.id} · Justificant compartit · {o.receipt.fullName} ·{" "}
+                          {formatEuro(o.receipt.amountCents)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                );
+              })()}
               <p className="text-xs text-muted-foreground tabular-nums">
                 {split.map((part) => formatEuro(part.amountCents)).join(" + ")} ={" "}
                 {formatEuro(split.reduce((a, part) => a + part.amountCents, 0))} · continua sent un sol

@@ -130,6 +130,11 @@ export interface Receipt {
   /** ISO yyyy-mm-dd */
   date: string;
   reference: string | null;
+  /**
+   * Set only on a single receipt that states it pays for several students (a joint payment).
+   * It never reconciles on its own: the treasurer links it by hand as a shared receipt.
+   */
+  covers?: { fullName: string; course: string }[];
 }
 
 export type ReceiptStatus = "coincidencia" | "sense_ingres" | "per_revisar" | "sense_identificar";
@@ -175,11 +180,15 @@ export type ReceiptOutcome =
   | "triple_pendent"
   | "revisio";
 
-/** A receipt the treasurer linked by hand to one fee of a confirmed joint income. */
+/**
+ * A receipt the treasurer linked by hand inside a confirmed joint income: to one fee, or, when
+ * `shared`, one single receipt for the whole income that vouches for every fee of the split.
+ */
 export interface ManualLink {
   receiptId: string;
   movement: Movement;
-  student: Student;
+  fees: Assignment[];
+  shared: boolean;
 }
 
 export type ReceiptFilter = "tots" | ReceiptStatus | "conciliat_manual" | "confirmat_auto";

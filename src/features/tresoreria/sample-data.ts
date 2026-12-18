@@ -49,6 +49,7 @@ export const SAMPLE_RECEIPTS: {
   amount: number;
   date: string;
   reference?: string;
+  covers?: { fullName: string; course: string }[];
 }[] = [
   { id: "JUS-001", fullName: "Martina Soler Vidal", course: "3r A", amount: 35, date: "2026-10-05", reference: "Quota AFA 2026-27" },
   { id: "JUS-002", fullName: "Pol Ferrer Roca", course: "1r B", amount: 35, date: "2026-10-05" },
@@ -61,4 +62,17 @@ export const SAMPLE_RECEIPTS: {
   { id: "JUS-009", fullName: "Jan Soler Camps", course: "5è A", amount: 35, date: "2026-10-22", reference: "REF-0008" },
   { id: "JUS-010", fullName: "Nil Bosch Sala", course: "4t B", amount: 35, date: "2026-11-12", reference: "Germans Bosch Sala" },
   { id: "JUS-011", fullName: "Mar Bosch Sala", course: "P3", amount: 35, date: "2026-11-12", reference: "Germans Bosch Sala" },
+  // One single proof of 70 € for both siblings: only usable as a shared receipt, linked by hand.
+  {
+    id: "JUS-012",
+    fullName: "Nil Bosch Sala i Mar Bosch Sala",
+    course: "4t B i P3",
+    amount: 70,
+    date: "2026-11-12",
+    reference: "Pagament conjunt germans Bosch Sala",
+    covers: [
+      { fullName: "Nil Bosch Sala", course: "4t B" },
+      { fullName: "Mar Bosch Sala", course: "P3" },
+    ],
+  },
 ];
