@@ -544,5 +544,25 @@ export async function buildExport(
   receiptSheet("Justificants sense ingrés", byStatus(["sense_ingres"]));
   receiptSheet("Justificants sense identificar", byStatus(["sense_identificar"]));
 
+  // Current confirmed fees only: receipts and pending/undone decisions never add members.
+  const members = wb.addWorksheet("Famílies sòcies");
+  members.columns = [{ width: 30 }, { width: 10 }, { width: 16 }];
+  styleHeader(members.addRow(["Alumne", "Curs", "Quota pagada"]));
+  const seenStudents = new Set<string>();
+  for (const r of resolved) {
+    if (!r.confirmed || r.effectiveCategory !== "quotes") continue;
+    const fees = r.split
+      ? r.assignments
+      : r.student
+        ? [{ student: r.student, amountCents: r.movement.amountCents }]
+        : [];
+    for (const { student, amountCents } of fees) {
+      if (seenStudents.has(student.id)) continue;
+      seenStudents.add(student.id);
+      const row = members.addRow([student.name, student.course, amountCents / 100]);
+      row.getCell(3).numFmt = MONEY_FORMAT;
+    }
+  }
+
   return write(wb);
 }

@@ -767,3 +767,90 @@ describe("Resum de dalt: dues xifres", () => {
     expect(movements).toHaveLength(s.totals.importedCount);
   });
 });
+
+describe("Excel: Famílies sòcies", () => {
+  async function setup() {
+    const { movements, students } = await loadSample();
+    const proposals = proposeAll(movements, students, QUOTA);
+    const results = reconcileReceipts(buildSampleReceipts(), students, movements);
+    const plans = planAutoConfirmations(results, students, proposals, QUOTA);
+    const auto = applyAutoConfirmations({}, plans, {});
+    const id = (name: string) => {
+      const student = students.find((s) => s.name === name);
+      if (!student) throw new Error(`missing ${name}`);
+      return student.id;
+    };
+    async function workbook(decisions: Record<string, Decision>) {
+      const resolved = resolveAll(movements, students, proposals, decisions, QUOTA);
+      const wb = new ExcelJS.Workbook();
+      await wb.xlsx.load(await buildExport(resolved, computeTotals(resolved, movements), {
+        receipts: describeReceipts(results, plans, decisions, {}), undoneIds: [],
+      }));
+      const sheet = wb.getWorksheet("Famílies sòcies");
+      if (!sheet) throw new Error("missing Famílies sòcies");
+      expect(sheet.getRow(1).values).toEqual([, "Alumne", "Curs", "Quota pagada"]);
+      const rows: unknown[][] = [];
+      sheet.eachRow((row, n) => {
+        if (n === 1) return;
+        expect(row.getCell(3).type).toBe(ExcelJS.ValueType.Number);
+        rows.push([row.getCell(1).value, row.getCell(2).value, row.getCell(3).value]);
+      });
+      return { wb, rows };
+    }
+    return { movements, id, auto, workbook };
+  }
+
+  it("excludes pending fees and receipts without income before any confirmation", async () => {
+    const { workbook } = await setup();
+    expect((await workbook({})).rows).toEqual([]);
+  });
+
+  it("includes manual and automatic confirmations, but not pending or receipt-only students", async () => {
+    const { movements, id, auto, workbook } = await setup();
+    const martina = find(movements, "Martina Soler Vidal");
+    const manual: Decision = { category: "quotes", studentId: id("Martina Soler Vidal"), confirmed: true };
+    expect((await workbook({ [martina.id]: manual })).rows).toEqual([["Martina Soler Vidal", "3r A", 35]]);
+    const combined = await workbook({ ...auto.decisions, [martina.id]: manual });
+    expect(combined.rows).toEqual([
+      ["Martina Soler Vidal", "3r A", 35], ["Pol Ferrer Roca", "1r B", 35], ["Ona Riera Font", "P5", 35],
+    ]);
+    // Clara and Jan have identified receipts but no income; Biel's duplicate fees remain pending.
+    expect(combined.rows.flat()).not.toContain("Clara Mas Ribas");
+    expect(combined.rows.flat()).not.toContain("Jan Soler Camps");
+    expect(combined.rows.flat()).not.toContain("Biel Costa Pons");
+  });
+
+  it("exports a confirmed 70 euro split as two numeric 35 euro fees, never the whole income", async () => {
+    const { movements, id, workbook } = await setup();
+    const joint = find(movements, "germans Nil i Mar");
+    const decision: Decision = { category: "quotes", studentId: null, confirmed: true, split: [
+      { studentId: id("Nil Bosch Sala"), amountCents: QUOTA },
+      { studentId: id("Mar Bosch Sala"), amountCents: QUOTA },
+    ] };
+    const { wb, rows } = await workbook({ [joint.id]: decision });
+    expect(rows).toEqual([["Nil Bosch Sala", "4t B", 35], ["Mar Bosch Sala", "P3", 35]]);
+    expect(wb.getWorksheet("Moviments")?.getRow(joint.row).getCell(7).value).toBe(70);
+    expect((await workbook({ [joint.id]: { ...decision, confirmed: false } })).rows).toEqual([]);
+  });
+
+  it("drops undone automatic and manual confirmations and deduplicates confirmed students", async () => {
+    const { movements, id, auto, workbook } = await setup();
+    const martina = find(movements, "Martina Soler Vidal");
+    const pol = find(movements, "Pol Ferrer Roca");
+    const decisions = { ...auto.decisions };
+    delete decisions[martina.id];
+    delete decisions[pol.id];
+    expect((await workbook(decisions)).rows).toEqual([["Ona Riera Font", "P5", 35]]);
+    const duplicateFees = movements.filter((m) => m.concept.includes("Biel Costa Pons"));
+    expect(duplicateFees).toHaveLength(2);
+    const duplicated: Record<string, Decision> = {};
+    for (const movement of duplicateFees) duplicated[movement.id] = {
+      category: "quotes", studentId: id("Biel Costa Pons"), confirmed: true,
+    };
+    expect((await workbook(duplicated)).rows).toEqual([["Biel Costa Pons", "6è A", 35]]);
+    for (const movement of duplicateFees) duplicated[movement.id] = {
+      category: "quotes", studentId: id("Biel Costa Pons"), confirmed: false,
+    };
+    expect((await workbook(duplicated)).rows).toEqual([]);
+  });
+});
